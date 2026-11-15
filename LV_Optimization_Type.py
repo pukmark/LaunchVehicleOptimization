@@ -10,6 +10,7 @@ import numpy as np
 import casadi as ca
 from scipy.optimize import least_squares, minimize_scalar
 import Atmosphere_Type as Atm_Type
+from KKTSensitivity import active_set_sensitivity
 import LV_Type_scaled as LV_Type
 import LV_Plot as LVp
 import pickle
@@ -316,8 +317,14 @@ class InitialGuessConstraintDiagnostics:
 
     def residuals(self, phase):
         if phase not in self.score_functions:
-            self.score_functions[phase] = self.residual_function([phase], [self.opti.x])
+            arguments = [self.opti.x]
+            if self.opti.p.numel():
+                arguments.append(self.opti.p)
+            self.score_functions[phase] = self.residual_function([phase], arguments)
         initial = self.opti.debug.value(self.opti.x, self.opti.initial())
+        if self.opti.p.numel():
+            return np.asarray(self.score_functions[phase](
+                initial, self.opti.debug.value(self.opti.p))).reshape(-1)
         return np.asarray(self.score_functions[phase](initial)).reshape(-1)
 
     def add(self, phase, name, constraint, scale=1., unit='dimensionless', components=None, squared=False):
@@ -428,9 +435,8 @@ class VLType(PythonMsg):
     launch_site: dict = field(default=None)
 
 @dataclass
-class _ParameterBuffer:
-    """Pin selected dispersion factors with a two-sided inequality buffer.
-    """
+class _EqualityParameters:
+    """Fix selected inputs with exact equality constraints."""
 
     LAUNCH_LIMITS = ('FirstStage_MaxDynamicPressure', 'Booster_MaxDynamicPressure',
                      'FirstStage_StageSeparationMaxDynamicPressure',
@@ -439,18 +445,14 @@ class _ParameterBuffer:
     MULTIPLIERS = {'FirstStageIsp', 'SecondStageIsp', 'FirstStageThrust', 'SecondStageThrust',
                    'FirstStageCx0', 'BoosterStageCx0', 'AtmosphereDensity'}
 
-    def __init__(self, opti, dispersion, names, eps, equalities=False, launch_limits=None):
+    def __init__(self, opti, dispersion, names, launch_limits=None):
         self.opti = opti
         self.rows = {}
         self.physical_isp = None
-        self.equalities = bool(equalities)
         names = list(names or [])
         unknown = [name for name in names if name not in self.SUPPORTED]
         if unknown:
             raise ValueError(f'Unknown dispersion factor: {", ".join(unknown)}')
-        if names and not self.equalities and (not np.isfinite(eps) or eps <= 0):
-            raise ValueError('parameter_eps must be positive and finite.')
-        self.eps = float(eps)
         for name in names:
             if name in self.LAUNCH_LIMITS and (launch_limits is None or name not in launch_limits):
                 raise ValueError(f'Missing nominal launch limit: {name}')
@@ -461,19 +463,11 @@ class _ParameterBuffer:
                 raise ValueError(f'{name} nominal must be positive.')
             variable = opti.variable()
             index = int(opti.ng)
-            if self.equalities:
-                equality = variable == nominal
-                opti.subject_to(equality)
-                upper = lower = None
-            else:
-                equality = None
-                upper = variable <= nominal + self.eps
-                lower = variable >= nominal - self.eps
-                opti.subject_to(upper)
-                opti.subject_to(lower)
+            equality = variable == nominal
+            opti.subject_to(equality)
             opti.set_initial(variable, nominal)
-            self.rows[name] = {'variable': variable, 'upper': upper, 'lower': lower,
-                               'equality': equality, 'index': index, 'nominal': nominal}
+            self.rows[name] = {'variable': variable, 'equality': equality,
+                               'index': index, 'nominal': nominal}
 
     @property
     def active(self):
@@ -530,7 +524,7 @@ class _ParameterBuffer:
         return ca.vertcat(self.scale('FirstStageThrust'), self.scale('FirstStageIsp'))
 
     def bind_second_stage_isp(self, vacuum_isp):
-        """Physical vacuum specific impulse, with the multiplier free inside the buffer."""
+        """Physical vacuum specific impulse for a selected equality-constrained input."""
         row = self.rows.get('SecondStageIsp')
         if row is None:
             self.physical_isp = None
@@ -542,27 +536,51 @@ class _ParameterBuffer:
         """Map constraint duals to sensitivities of the directly maximized payload."""
         report = {}
         for name, row in self.rows.items():
-            if row['equality'] is not None:
-                lam = value(self.opti.lam_g)
-                multiplier = float(lam[row['index']])
-                upper = lower = None
-                sensitivity = multiplier
-            else:
-                upper = float(value(self.opti.dual(row['upper'])))
-                lower = float(value(self.opti.dual(row['lower'])))
-                multiplier = None
-                sensitivity = upper - lower
+            lam = value(self.opti.lam_g)
+            multiplier = float(lam[row['index']])
             report[name] = {
                 'nominal': row['nominal'],
                 'value': float(value(row['variable'])),
-                'eps': self.eps,
-                'upper_dual': upper,
-                'lower_dual': lower,
                 'equality_dual': multiplier,
-                'dual_sensitivity': sensitivity,
-                'payload_sensitivity': sensitivity,
+                'dual_sensitivity': multiplier,
+                'payload_sensitivity': multiplier,
             }
         return report
+
+
+class _KKTParameters(_EqualityParameters):
+    """Fixed Opti parameters for differentiated KKT sensitivity."""
+
+    def __init__(self, opti, dispersion, names, launch_limits):
+        self.opti = opti
+        self.rows = {}
+        self.names = list(names)
+        self.physical_isp = None
+        if not self.names or len(set(self.names)) != len(self.names):
+            raise ValueError("Select distinct sensitivity parameters.")
+        unknown = set(self.names) - self.SUPPORTED
+        if unknown:
+            raise ValueError(f"Unknown sensitivity parameters: {sorted(unknown)}")
+        for name in self.names:
+            nominal = float(launch_limits[name] if name in self.LAUNCH_LIMITS else getattr(dispersion, name))
+            parameter = opti.parameter()
+            opti.set_value(parameter, nominal)
+            self.rows[name] = {"variable": parameter, "nominal": nominal}
+        self.theta = ca.vertcat(*[self.rows[name]["variable"] for name in self.names])
+
+    @staticmethod
+    def partition_rates(vehicle, dispersion):
+        propellant = [float(vehicle.FirstStagePropellentMass) - float(dispersion.FirstStage_PropMass),
+                      float(vehicle.SecondStagePropellentMass) - float(dispersion.SecondStage_PropMass)]
+        dry = [float(vehicle.EmptyFirstStageMass) - float(dispersion.FirstStage_EmptyMass),
+               float(vehicle.EmptySecondStageMass) - float(dispersion.SecondStage_EmptyMass)]
+        ratio = [dry[index] / propellant[index] for index in (0, 1)]
+        total = sum(propellant)
+        return {'stack': (ratio[0] - ratio[1]) * total,
+                'second_full': -(1.0 + ratio[1]) * total,
+                'second_empty': -ratio[1] * total,
+                'first_empty': ratio[0] * total}
+
 
 
 class LV_Optimization(VLType):
@@ -592,11 +610,14 @@ class LV_Optimization(VLType):
                          ipopt_options = None,
                          output_dir = 'Results',
                          initial_guess_diagnostics: bool = True,
-                         lifted_parameters=None,
-                         parameter_eps: float = 1e-6,
-                         parameter_equalities: bool = False):
+                         sensitivity_parameters=None,
+                         sensitivity_method=None):
         if RecoveryStrategy not in {'EXP', 'ASDS', 'RTLS'}:
             raise ValueError(f'Unknown recovery strategy: {RecoveryStrategy}')
+        if sensitivity_method not in {None, 'equality', 'kkt'}:
+            raise ValueError(f'Unknown sensitivity method: {sensitivity_method}')
+        if bool(sensitivity_parameters) != bool(sensitivity_method):
+            raise ValueError('Sensitivity parameters and method must be provided together.')
         if init_guess is None:
             init_guess = 0.5
         elif isinstance(init_guess, dict):
@@ -610,7 +631,7 @@ class LV_Optimization(VLType):
                 init_guess['u4_reentry'] = float(np.asarray(init_guess['u4_reentry']).item()) * self.rocket_return.scaleU[0]
 
         Target_Orbit = dict(Target_Orbit)
-        
+
         Target_Orbit["a"] = 0.5 * (Target_Orbit["apogee"] + Target_Orbit["perigee"]) # semi-major axis
         Target_Orbit["e"] = (Target_Orbit["apogee"] - Target_Orbit["perigee"]) / (Target_Orbit["apogee"] + Target_Orbit["perigee"]) # eccentricity    
 
@@ -624,9 +645,11 @@ class LV_Optimization(VLType):
         # define the optimization problem
         opti = ca.Opti()
         launch_limits = {name: float(getattr(self.booster, name))
-                         for name in _ParameterBuffer.LAUNCH_LIMITS}
-        lifted = _ParameterBuffer(opti, self.ScenarioDispersion, lifted_parameters, parameter_eps,
-                                  equalities=parameter_equalities, launch_limits=launch_limits)
+                         for name in _EqualityParameters.LAUNCH_LIMITS}
+        lifted = (_KKTParameters(opti, self.ScenarioDispersion, sensitivity_parameters, launch_limits)
+                  if sensitivity_method == 'kkt' else
+                  _EqualityParameters(opti, self.ScenarioDispersion, sensitivity_parameters,
+                                      launch_limits=launch_limits))
         lifted.bind_second_stage_isp(self.eci.SecondStage_Vac_Isp)
         diagnostics = InitialGuessConstraintDiagnostics(opti, enabled=initial_guess_diagnostics)
         local_components = ('x', 'z', 'vx', 'vz', 'mass')
@@ -1459,7 +1482,8 @@ class LV_Optimization(VLType):
                 return {'m': 1000., 'm/s': 100., 'kg': 1000., 's': 10.}.get(unit, 1.)
 
             recovery_residual_function = diagnostics.residual_function(
-                recovery_phases, [opti.x], recovery_tolerance)
+                recovery_phases, [opti.x, opti.p] if opti.p.numel() else [opti.x],
+                recovery_tolerance)
             recovery_indices = ca.Function('recovery_guess_indices', [opti.x],
                                            [ca.vertcat(*[ca.vec(variable) for variable in recovery_inputs])])
             recovery_indices = np.asarray(recovery_indices(np.arange(opti.nx))).reshape(-1).astype(int)
@@ -1480,7 +1504,7 @@ class LV_Optimization(VLType):
                 packed = recovery_reference.copy()
                 packed[recovery_indices] = np.concatenate(
                     [np.asarray(value, dtype=float).reshape(-1, order='F') for value in values])
-                return recovery_residual_function(packed)
+                return recovery_residual_function(packed, opti.debug.value(opti.p)) if opti.p.numel() else recovery_residual_function(packed)
 
             recovery_seed = {
                 'ballistic_time': float(dt4_ballistic_guess) * self.rocket_return.scaleT,
@@ -1573,6 +1597,7 @@ class LV_Optimization(VLType):
         solve_error = None
         objective_value = None
         parameter_duals = None
+        kkt_report = None
         try:
             sol = opti.solve()
             objective_value = float(sol.value(opti.f))
@@ -1606,8 +1631,17 @@ class LV_Optimization(VLType):
                     dt4_boostback_scaled_sol = np.array(sol.value(dt4_boostback))
                     x4_boostback_scaled_sol = np.array(sol.value(x4_boostback))
                     u4_boostback_scaled_sol = np.array(sol.value(u4_boostback))
-            if lifted.active:
+            if type(lifted) is _EqualityParameters and lifted.active:
                 parameter_duals = lifted.evaluate(sol.value)
+            if isinstance(lifted, _KKTParameters):
+                outputs = {'performance_kg': x3f[6] - propellent_mass_for_final_dv}
+                if type(payload_mass_scaled) == ca.MX:
+                    outputs['payload_kg'] = payload_mass_scaled * self.booster.scaleX[4]
+                try:
+                    kkt_report = active_set_sensitivity(
+                        opti, sol, lifted.theta, lifted.names, outputs)
+                except Exception as exc:
+                    kkt_report = {'error': f'{type(exc).__name__}: {exc}'}
 
         except RuntimeError as exc:
             solve_error = str(exc)
@@ -1889,7 +1923,7 @@ class LV_Optimization(VLType):
                     alt4_boostback_sol[k] = ca.norm_2(ca.vertcat(x4_boostback_vec_sol[0,k], self.rocket_return.R0+x4_boostback_vec_sol[1,k])) - self.rocket_return.R0
                     vel4_boostback_sol[k] = ca.norm_2(ca.vertcat(x4_boostback_vec_sol[2,k], x4_boostback_vec_sol[3,k]))
                     Qdyn4_boostback_sol[k] = 0.5 * (self.atmosphere.rho_fun(alt4_boostback_sol[k]) * self.ScenarioDispersion.AtmosphereDensity) * vel4_boostback_sol[k]**2
-        
+
             N4_ballistic = 25
             x4_ballistic_sol = np.zeros((self.rocket_return.nx, N4_ballistic+1))
             alt4_ballistic_sol, vel4_ballistic_sol = np.zeros((N4_ballistic+1,1)), np.zeros((N4_ballistic+1,1))
@@ -2008,7 +2042,8 @@ class LV_Optimization(VLType):
         self.Solution['objective'] = objective_value
         if parameter_duals is not None:
             self.Solution['parameter_duals'] = parameter_duals
-            self.Solution['parameter_eps'] = lifted.eps
+        if kkt_report is not None:
+            self.Solution['kkt_sensitivity'] = kkt_report
         self.Solution['return_status'] = opti.return_status()
         self.Solution['success'] = opti.stats()['success']
         self.Solution['iter_count'] = opti.stats().get('iter_count')
