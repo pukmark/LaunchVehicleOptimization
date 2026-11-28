@@ -34,76 +34,41 @@ def active_set_sensitivity(opti, solution, theta, names, outputs=None,
     decision = opti.x
     constraints = opti.g
     objective = opti.f
-    multiplier = ca.MX.sym('lam', constraints.numel())
-    lagrangian = objective + ca.dot(multiplier, constraints)
-    hessian, gradient = ca.hessian(lagrangian, decision)
-    pieces = [hessian, ca.jacobian(gradient, theta), ca.jacobian(constraints, decision),
-              ca.jacobian(constraints, theta), ca.jacobian(objective, decision),
-              ca.jacobian(objective, theta), gradient]
-    output_names = list((outputs or {}).keys())
-    for name in output_names:
-        expression = outputs[name]
-        pieces.extend((ca.jacobian(expression, decision), ca.jacobian(expression, theta)))
-    evaluate = ca.Function('kkt_pieces', [decision, multiplier, theta], pieces)
-
     x_value = _column(solution.value(decision))
     lam_g = _column(solution.value(opti.lam_g))
-    # This Opti build puts every bound in g. Variable-bound multipliers are not
-    # exposed, and the transcription does not set lbx/ubx.
-    lam_x = np.zeros(x_value.size)
     theta_value = _column(solution.value(theta))
     state_count, parameter_count = x_value.size, len(names)
-    values = evaluate(x_value, lam_g, theta_value)
-    cursor = 0
+    blocks = _evaluate_derivatives(
+        decision, constraints, objective, theta, outputs or {},
+        x_value, lam_g, theta_value)
 
-    def take():
-        nonlocal cursor
-        block = values[cursor]
-        cursor += 1
-        return block
-
-    hessian_value = _csc(take())
-    mixed = np.array(take(), dtype=float).reshape(state_count, parameter_count)
-    constraint_jacobian = _csc(take())
-    constraint_parameter = np.array(take(), dtype=float).reshape(lam_g.size, parameter_count)
-    objective_state = np.array(take(), dtype=float).reshape(1, state_count)
-    objective_parameter = np.array(take(), dtype=float).reshape(1, parameter_count)
-    stationarity = np.array(take(), dtype=float).reshape(-1) + lam_x
-    output_state, output_parameter = [], []
-    for _ in output_names:
-        output_state.append(np.array(take(), dtype=float).reshape(1, -1))
-        output_parameter.append(np.array(take(), dtype=float).reshape(1, -1))
+    hessian_value = _csc(blocks['hessian'])
+    mixed = _matrix(blocks['lagrangian_state_parameter'], state_count, parameter_count)
+    constraint_jacobian = _csc(blocks['constraint_state'])
+    constraint_parameter = _matrix(
+        blocks['constraint_parameter'], lam_g.size, parameter_count)
+    objective_state = _matrix(blocks['objective_state'], 1, state_count)
+    objective_parameter = _matrix(blocks['objective_parameter'], 1, parameter_count)
+    # This transcription puts bounds in g, so no separate variable-bound
+    # multiplier contributes to stationarity.
+    stationarity = _column(blocks['stationarity'])
 
     g_value = _column(solution.value(constraints))
     lower = _column(solution.value(opti.lbg))
     upper = _column(solution.value(opti.ubg))
     lower_parameter = _parameter_jacobian(opti.lbg, theta, theta_value, lam_g.size, parameter_count)
     upper_parameter = _parameter_jacobian(opti.ubg, theta, theta_value, lam_g.size, parameter_count)
-    equality = np.isfinite(lower) & np.isfinite(upper) & (np.abs(upper - lower) <= 1e-10)
-    upper_slack = np.where(np.isfinite(upper), upper - g_value, np.inf)
-    lower_slack = np.where(np.isfinite(lower), g_value - lower, np.inf)
-    slack = np.minimum(upper_slack, lower_slack)
-    strong = (~equality) & (np.abs(lam_g) >= lam_tol) & (slack <= bound_tol)
-    weak = (~equality) & (np.abs(lam_g) < lam_tol) & (slack <= bound_tol)
-    active = np.flatnonzero(equality | strong)
-    use_lower = equality | (lower_slack <= upper_slack)
-    bound_parameter = np.where(use_lower[:, None], lower_parameter, upper_parameter)
+    active_set = _select_active_constraints(
+        g_value, lower, upper, lam_g, lower_parameter, upper_parameter,
+        lam_tol, bound_tol)
+    bound_parameter = active_set['bound_parameter']
 
+    active = active_set['indices']
     jacobian = constraint_jacobian[active, :]
     parameter_jacobian = (constraint_parameter - bound_parameter)[active, :]
 
-    kkt = sparse.bmat(
-        [[hessian_value, jacobian.T], [jacobian, sparse.csc_matrix((jacobian.shape[0], jacobian.shape[0]))]],
-        format='csc')
-    rhs = -np.vstack([mixed, parameter_jacobian])
-    solution_columns = []
-    factorization = splu(kkt)
-    for column in range(rhs.shape[1]):
-        solution_columns.append(factorization.solve(np.ascontiguousarray(rhs[:, column])))
-    primal_dual = np.column_stack(solution_columns)
-    residual = kkt @ primal_dual - rhs
-    scale = max(1.0, float(np.max(np.abs(rhs))))
-    dz = primal_dual[:x_value.size, :]
+    dz, linear_residual = _solve_kkt_system(
+        hessian_value, jacobian, mixed, parameter_jacobian, state_count)
     chain = objective_state @ dz + objective_parameter
     envelope = lam_g.reshape(1, -1) @ (constraint_parameter - bound_parameter) + objective_parameter
 
@@ -113,18 +78,85 @@ def active_set_sensitivity(opti, solution, theta, names, outputs=None,
         'dJ': [float(value) for value in chain.reshape(-1)],
         'dJ_envelope': [float(value) for value in envelope.reshape(-1)],
         'outputs': {},
-        'active_equalities': int(np.count_nonzero(equality)),
-        'active_inequalities': int(np.count_nonzero(strong)),
-        'weakly_active': int(np.count_nonzero(weak)),
+        'active_equalities': int(np.count_nonzero(active_set['equality'])),
+        'active_inequalities': int(np.count_nonzero(active_set['strong'])),
+        'weakly_active': int(np.count_nonzero(active_set['weak'])),
         'stationarity_residual': float(np.linalg.norm(stationarity)),
-        'linear_residual': float(np.max(np.abs(residual)) / scale),
+        'linear_residual': linear_residual,
         'lam_tol': lam_tol,
         'bound_tol': bound_tol,
     }
-    for name, state_row, parameter_row in zip(output_names, output_state, output_parameter):
+    for name in outputs or {}:
+        state_row = _matrix(blocks[('output_state', name)], 1, state_count)
+        parameter_row = _matrix(blocks[('output_parameter', name)], 1, parameter_count)
         derivative = state_row @ dz + parameter_row
         report['outputs'][name] = [float(value) for value in derivative.reshape(-1)]
     return report
+
+
+def _evaluate_derivatives(decision, constraints, objective, theta, outputs,
+                          x_value, multiplier_value, theta_value):
+    """Evaluate named derivative blocks at the nominal KKT point."""
+    multiplier = ca.MX.sym('lam', constraints.numel())
+    lagrangian = objective + ca.dot(multiplier, constraints)
+    hessian, stationarity = ca.hessian(lagrangian, decision)
+    expressions = [
+        ('hessian', hessian),
+        ('lagrangian_state_parameter', ca.jacobian(stationarity, theta)),
+        ('constraint_state', ca.jacobian(constraints, decision)),
+        ('constraint_parameter', ca.jacobian(constraints, theta)),
+        ('objective_state', ca.jacobian(objective, decision)),
+        ('objective_parameter', ca.jacobian(objective, theta)),
+        ('stationarity', stationarity),
+    ]
+    for name, expression in outputs.items():
+        expressions.extend([
+            (('output_state', name), ca.jacobian(expression, decision)),
+            (('output_parameter', name), ca.jacobian(expression, theta)),
+        ])
+    evaluate = ca.Function(
+        'kkt_derivatives', [decision, multiplier, theta],
+        [expression for _, expression in expressions])
+    values = evaluate(x_value, multiplier_value, theta_value)
+    return {key: value for (key, _), value in zip(expressions, values)}
+
+
+def _select_active_constraints(g_value, lower, upper, multipliers,
+                               lower_parameter, upper_parameter,
+                               lam_tol, bound_tol):
+    """Classify constraints and select the derivative of the active bound."""
+    equality = np.isfinite(lower) & np.isfinite(upper) & (np.abs(upper - lower) <= 1e-10)
+    upper_slack = np.where(np.isfinite(upper), upper - g_value, np.inf)
+    lower_slack = np.where(np.isfinite(lower), g_value - lower, np.inf)
+    slack = np.minimum(upper_slack, lower_slack)
+    strong = (~equality) & (np.abs(multipliers) >= lam_tol) & (slack <= bound_tol)
+    weak = (~equality) & (np.abs(multipliers) < lam_tol) & (slack <= bound_tol)
+    use_lower = equality | (lower_slack <= upper_slack)
+    return {
+        'equality': equality,
+        'strong': strong,
+        'weak': weak,
+        'indices': np.flatnonzero(equality | strong),
+        'bound_parameter': np.where(use_lower[:, None], lower_parameter, upper_parameter),
+    }
+
+
+def _solve_kkt_system(hessian, constraint_jacobian, mixed,
+                      constraint_parameter, state_count):
+    """Solve one differentiated KKT system for all parameter columns."""
+    constraint_count = constraint_jacobian.shape[0]
+    kkt = sparse.bmat(
+        [[hessian, constraint_jacobian.T],
+         [constraint_jacobian, sparse.csc_matrix((constraint_count, constraint_count))]],
+        format='csc')
+    rhs = -np.vstack([mixed, constraint_parameter])
+    factorization = splu(kkt)
+    columns = [factorization.solve(np.ascontiguousarray(rhs[:, column]))
+               for column in range(rhs.shape[1])]
+    primal_dual = np.column_stack(columns)
+    residual = kkt @ primal_dual - rhs
+    scale = max(1.0, float(np.max(np.abs(rhs))))
+    return primal_dual[:state_count, :], float(np.max(np.abs(residual)) / scale)
 
 
 def _parameter_jacobian(expression, theta, theta_value, rows, columns):
@@ -136,6 +168,10 @@ def _parameter_jacobian(expression, theta, theta_value, rows, columns):
 
 def _column(value):
     return np.array(value, dtype=float).reshape(-1)
+
+
+def _matrix(value, rows, columns):
+    return np.array(value, dtype=float).reshape(rows, columns)
 
 
 def _csc(matrix):
