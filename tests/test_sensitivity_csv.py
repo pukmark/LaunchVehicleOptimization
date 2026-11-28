@@ -12,7 +12,7 @@ import numpy as np
 
 from LV_Type_scaled import DispesrionFactorsType
 from OptimizationGUI import ComparisonCase, OptimizationApp, nominal_request
-from PayloadSensitivity import compute_sensitivities
+from PayloadSensitivity import compute_sampled_sensitivities
 from SensitivityCSV import export_sensitivity_csv
 from VehicleDefinitions import VEHICLE_PARAMETERS
 
@@ -39,7 +39,7 @@ class SensitivityCSVTests(unittest.TestCase):
         initial = dict(x1=np.arange(15).reshape(5, 3), payload_mass=np.array(9000.))
         request = self.request()
         request['recovery'] = 'ASDS'
-        report = compute_sensitivities(request, {'SecondStageIsp': .0123456789012345},
+        report = compute_sampled_sensitivities(request, {'SecondStageIsp': .0123456789012345},
             recoveries=['ASDS', 'RTLS'], solve=solve, initial_solution=initial)
         original = deepcopy(report)
         # Export must not consult the current built-in definition or the form.
@@ -70,7 +70,7 @@ class SensitivityCSVTests(unittest.TestCase):
             if request['recovery'] == 'RTLS' or request['dispersion']['SecondStageIsp'] > 1:
                 raise RuntimeError('Failed, solver\nreason')
             return dict(success=True, payload_mass=10000.)
-        report = compute_sensitivities(self.request(), {'SecondStageIsp': .01},
+        report = compute_sampled_sensitivities(self.request(), {'SecondStageIsp': .01},
                                       recoveries=['ASDS', 'RTLS'], solve=solve)
         records = self.read_export(report)
         self.assertEqual(len(records), 3)
@@ -83,7 +83,7 @@ class SensitivityCSVTests(unittest.TestCase):
     def test_physical_parameter_units_and_nominal_vs_effective_vehicle(self):
         request = self.request()
         request['dispersion']['FirstStageThrust'] = .9
-        report = compute_sensitivities(request, {'FirstStage_MaxDynamicPressure': 300.},
+        report = compute_sampled_sensitivities(request, {'FirstStage_MaxDynamicPressure': 300.},
             solve=lambda candidate, init_guess=None: dict(success=True, payload_mass=10000.))
         records = self.read_export(report)
         self.assertEqual(records[1]['parameter_unit'], 'Pa')

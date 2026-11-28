@@ -110,150 +110,43 @@ def validate_steps(request, steps):
     return parsed
 
 
-def _dual_names(request, steps):
-    """Inputs whose payload derivative is available from constraint multipliers."""
-    from LV_Optimization_Type import _EqualityParameters
-    return [name for name in steps if name in _EqualityParameters.SUPPORTED]
-
-
-def expected_sensitivity_evaluations(request, steps):
-    """Solves the sensitivity tab will run for this selection."""
-    request = sensitivity_request(request)
-    dual = _dual_names(request, steps)
-    central = len(steps) - len(dual)
-    return (1 if dual else 0) + ((1 + 2 * central) if central else 0)
-
-
-def _multiplier_rows(request, steps, names, solution, payload, error):
-    rows = []
-    duals = (solution or {}).get('parameter_duals') or {}
-    values = parameter_values(request)
-    for name in names:
-        row = dict(parameter=name, base=values[name], step=steps[name],
-                   minus_payload=None, plus_payload=None, derivative=None,
-                   delta_payload=None, percent=None, status='Failed', errors={})
-        record = duals.get(name)
-        if error or payload is None or record is None:
-            row['errors']['multiplier'] = error or 'Solver did not return a multiplier'
-        else:
-            derivative = float(record['payload_sensitivity'])
-            delta = derivative * steps[name]
-            percent = 100 * delta / payload
-            if np.isfinite([derivative, delta, percent]).all():
-                row.update(derivative=derivative, delta_payload=delta, percent=percent,
-                           status='Equality multiplier',
-                           equality_dual=float(record['equality_dual']))
-            else:
-                row['errors']['multiplier'] = 'Nonfinite multiplier'
-        rows.append(row)
-    return rows
-
-
-def compute_reported_sensitivities(base_request, steps, *, solve=None, initial_solution=None,
-                                   checkpoint=None, cancel_callback=None, recoveries=None,
-                                   sensitivity_method='equality'):
-    """Sensitivities shown in the tab.
-
-    Selected inputs use the requested one-solve sensitivity method. The sampled
-    path re-solves at plus and minus each step.
-    """
-    if sensitivity_method not in {'equality', 'kkt'}:
-        raise ValueError(f'Unknown sensitivity method: {sensitivity_method}')
+def compute_sensitivities(base_request, steps, *, initial_solution=None,
+                          checkpoint=None, cancel_callback=None, recoveries=None):
+    """Read payload derivatives stored by the nominal sensitivity-enabled solve."""
     request = sensitivity_request(base_request)
     steps = validate_steps(request, steps)
     strategies = validate_recoveries(request, recoveries)
-    if len(strategies) > 1:
-        return _compute_recoveries(
-            request, steps, strategies, solve=solve, initial_solution=initial_solution,
-            checkpoint=checkpoint, cancel_callback=cancel_callback,
-            sensitivity_method=sensitivity_method,
-            run=compute_reported_sensitivities,
-            total_per_strategy=expected_sensitivity_evaluations(request, steps))
-    request['recovery'] = strategies[0]
-    dual = _dual_names(request, steps)
-    central = {name: steps[name] for name in steps if name not in dual}
-    if not dual:
-        return compute_sensitivities(request, central, solve=solve, initial_solution=initial_solution,
-                                     checkpoint=checkpoint, cancel_callback=cancel_callback,
-                                     recoveries=[strategies[0]])
-    solve = solve or _solve_candidate
-    report = dict(request=request, steps=steps, baseline=None, rows=[],
-                  evaluations=0, total=expected_sensitivity_evaluations(request, steps),
-                  termination='Running')
+    if strategies != [request['recovery']]:
+        raise ValueError('Sensitivity uses the nominal solve recovery strategy only.')
+    if not initial_solution or not initial_solution.get('success'):
+        raise ValueError('Run the nominal maximum-payload case before computing sensitivities.')
 
-    def publish():
-        if checkpoint:
-            checkpoint(deepcopy(report))
-
-    def stopped():
-        return cancel_callback is not None and cancel_callback()
-
-    if stopped():
-        report['termination'] = 'Cancelled'
-        publish()
-        return report
-    try:
-        solve_options = dict(sensitivity_parameters=list(dual),
-                             sensitivity_method=sensitivity_method)
-        solution = solve(deepcopy(request), init_guess=deepcopy(initial_solution), **solve_options)
-        if not solution.get('success'):
-            solution, payload, error = None, None, str(solution.get('return_status', 'Solver did not converge'))
-        else:
-            payload = float(np.asarray(solution['payload_mass']).item())
-            error = None if np.isfinite(payload) and payload > 0 else 'Solver returned an invalid payload'
-            if error:
-                payload = None
-    except Exception as exc:
-        solution, payload, error = None, None, str(exc)
-    finally:
-        report['evaluations'] += 1
-    report['baseline'] = dict(payload=payload, error=error)
-    if sensitivity_method == 'kkt':
-        kkt_result = (solution or {}).get('kkt_sensitivity') or {}
-        derivatives = kkt_result.get('outputs', {}).get('payload_kg')
-        if derivatives is None:
-            error = error or kkt_result.get('error', 'KKT sensitivity unavailable')
-        multiplier_rows = []
-        values = parameter_values(request)
-        for index, name in enumerate(dual):
-            derivative = None if derivatives is None else float(derivatives[index])
-            multiplier_rows.append(dict(parameter=name, base=values[name], step=steps[name],
-                                        minus_payload=None, plus_payload=None,
-                                        derivative=derivative,
-                                        delta_payload=None if derivative is None else derivative * steps[name],
-                                        percent=None if derivative is None else 100 * derivative * steps[name] / payload,
-                                        status='Failed' if derivative is None else 'KKT',
-                                        errors={'kkt': error} if derivative is None else {}))
-    else:
-        multiplier_rows = _multiplier_rows(request, steps, dual, solution, payload, error)
-    report['rows'] = list(multiplier_rows)
-    publish()
-    if central and not stopped():
-        def central_checkpoint(central_report):
-            by_name = {row['parameter']: row for row in multiplier_rows + central_report['rows']}
-            report['rows'] = [by_name[name] for name in steps if name in by_name]
-            report['evaluations'] = 1 + central_report['evaluations']
-            report['termination'] = central_report['termination']
-            publish()
-
-        central_report = compute_sensitivities(
-            request, central, solve=solve,
-            initial_solution=solution if error is None else initial_solution,
-            checkpoint=central_checkpoint, cancel_callback=cancel_callback)
-        by_name = {row['parameter']: row for row in multiplier_rows + central_report['rows']}
-        report['rows'] = [by_name[name] for name in steps if name in by_name]
-        report['evaluations'] = 1 + central_report['evaluations']
-        if report['baseline'].get('payload') is None:
-            report['baseline'] = central_report['baseline']
-    report['termination'] = ('Cancelled; partial results' if stopped() else
-                             'Complete with failed parameters' if any(row['errors'] for row in report['rows']) else
-                             'Complete')
-    publish()
+    derivative_report = initial_solution.get('sensitivity_derivatives') or {}
+    derivatives = derivative_report.get('outputs', {}).get('payload_kg')
+    error = derivative_report.get('error') if derivatives is None else None
+    by_name = dict(zip(derivative_report.get('names', ()), derivatives or ()))
+    payload = float(np.asarray(initial_solution['payload_mass']).item())
+    values = parameter_values(request)
+    rows = []
+    for name, step in steps.items():
+        derivative = None if name not in by_name else float(by_name[name])
+        rows.append(dict(parameter=name, base=values[name], step=step,
+                         minus_payload=None, plus_payload=None, derivative=derivative,
+                         delta_payload=None if derivative is None else derivative * step,
+                         percent=None if derivative is None else 100 * derivative * step / payload,
+                         status='Failed' if derivative is None else 'Analytic',
+                         errors={'sensitivity': error or 'Sensitivity unavailable'} if derivative is None else {}))
+    report = dict(request=request, steps=steps, baseline=dict(payload=payload, error=error),
+                  rows=rows, evaluations=0, total=0,
+                  termination=('Complete with failed parameters'
+                               if any(row['errors'] for row in rows) else 'Complete'))
+    if checkpoint:
+        checkpoint(deepcopy(report))
     return report
 
 
-def compute_sensitivities(base_request, steps, *, solve=None, initial_solution=None,
-                          checkpoint=None, cancel_callback=None, recoveries=None):
+def compute_sampled_sensitivities(base_request, steps, *, solve=None, initial_solution=None,
+                                  checkpoint=None, cancel_callback=None, recoveries=None):
     """Hold all other settings fixed and estimate d(max payload)/d(parameter).
 
     Failed optimizations never contribute to a derivative. Each perturbed solve
@@ -351,7 +244,7 @@ def compute_sensitivities(base_request, steps, *, solve=None, initial_solution=N
 
 
 def _compute_recoveries(request, steps, strategies, *, run=None, total_per_strategy=None, **options):
-    run = run or compute_sensitivities
+    run = run or compute_sampled_sensitivities
     if total_per_strategy is None:
         total_per_strategy = 1 + 2 * len(steps)
     checkpoint = options.pop('checkpoint')
@@ -412,12 +305,10 @@ def worker(directory):
         _atomic_json(directory / 'sensitivity_report.json', report)
         print(f"Sensitivity solve {report['evaluations']}/{report['total']} · {report['termination']}", flush=True)
 
-    method = settings.pop('method', 'equalities')
-    if method not in {'equalities', 'samples', 'kkt'}:
+    method = settings.pop('method', 'sensitivity')
+    if method not in {'samples', 'sensitivity'}:
         raise ValueError(f'Unknown sensitivity method: {method}')
-    run = compute_sensitivities if method == 'samples' else compute_reported_sensitivities
-    if method == 'kkt':
-        settings['sensitivity_method'] = 'kkt'
+    run = compute_sampled_sensitivities if method == 'samples' else compute_sensitivities
     run(**settings, initial_solution=initial, checkpoint=checkpoint,
         cancel_callback=lambda: (directory / 'CANCEL').exists())
 

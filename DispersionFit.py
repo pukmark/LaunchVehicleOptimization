@@ -126,8 +126,7 @@ def _validate_request(request):
     return dispersion
 
 
-def _solve_candidate(request, init_guess=None, ipopt_options=None,
-                     sensitivity_parameters=None, sensitivity_method=None):
+def _solve_candidate(request, init_guess=None, ipopt_options=None):
     from LV_Optimization_Type import LV_Optimization
     dispersion = _validate_request(request)
     model = LV_Optimization(dispersion, request['configuration'],
@@ -150,7 +149,7 @@ def _solve_candidate(request, init_guess=None, ipopt_options=None,
         RecoveryStrategy=request['recovery'], Target_Orbit=request['target_orbit'],
         payload_mass_predefined=request['payload_mass_predefined'], init_guess=init_guess,
         Plot_interm=False, print_ipopt=False, output_dir=None, ipopt_options=ipopt_options,
-        sensitivity_parameters=sensitivity_parameters, sensitivity_method=sensitivity_method)
+        compute_sensitivities=False)
 
 
 def simulation_channels(solution, phase):

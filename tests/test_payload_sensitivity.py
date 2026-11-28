@@ -3,6 +3,7 @@ from copy import deepcopy
 from dataclasses import asdict
 import json
 from pathlib import Path
+import pickle
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -13,8 +14,8 @@ from matplotlib.backends.backend_agg import FigureCanvasAgg
 
 from LV_Type_scaled import DispesrionFactorsType, VLType
 from OptimizationGUI import ComparisonCase, OptimizationApp, nominal_request
-from PayloadSensitivity import (compute_reported_sensitivities, compute_sensitivities, default_steps,
-                                draw_sensitivities, expected_sensitivity_evaluations, validate_steps, worker,
+from PayloadSensitivity import (compute_sensitivities, compute_sampled_sensitivities, default_steps,
+                                draw_sensitivities, validate_steps, worker,
                                 LAUNCH_PARAMETERS, parameter_values)
 
 
@@ -37,7 +38,7 @@ class PayloadSensitivityTests(unittest.TestCase):
             return {'success': True, 'payload_mass': np.array(payload), 'tag': 'baseline'}
 
         checkpoints = []
-        report = compute_sensitivities(request, {'SecondStageIsp': .01, 'SecondStage_EmptyMass': 40},
+        report = compute_sampled_sensitivities(request, {'SecondStageIsp': .01, 'SecondStage_EmptyMass': 40},
                                        solve=solve, checkpoint=checkpoints.append)
         self.assertEqual(request, original)
         self.assertEqual(report['evaluations'], 5)
@@ -87,7 +88,7 @@ class PayloadSensitivityTests(unittest.TestCase):
                 coefficients[name] * getattr(model, name) for name in LAUNCH_PARAMETERS),
                 configuration=candidate['configuration'])
 
-        report = compute_sensitivities(request, steps, solve=solve)
+        report = compute_sampled_sensitivities(request, steps, solve=solve)
         self.assertEqual(request, original)
         self.assertEqual(report['evaluations'], 11)
         baseline_parameters = calls[0]['configuration']['parameters']
@@ -108,7 +109,7 @@ class PayloadSensitivityTests(unittest.TestCase):
         for name in LAUNCH_PARAMETERS:
             solve = Mock()
             with self.subTest(parameter=name), self.assertRaises(ValueError):
-                compute_sensitivities(request, {name: 2 * parameter_values(request)[name]}, solve=solve)
+                compute_sampled_sensitivities(request, {name: 2 * parameter_values(request)[name]}, solve=solve)
             solve.assert_not_called()
 
     def test_multiple_recoveries_have_independent_baselines_guesses_and_derivatives(self):
@@ -124,7 +125,7 @@ class PayloadSensitivityTests(unittest.TestCase):
             return dict(success=True, payload_mass=10000 + coefficients[strategy] * candidate['dispersion']['FirstStageIsp'],
                         strategy=strategy)
 
-        report = compute_sensitivities(request, {'FirstStageIsp': .01}, solve=solve,
+        report = compute_sampled_sensitivities(request, {'FirstStageIsp': .01}, solve=solve,
                                        recoveries=['EXP', 'ASDS', 'RTLS'],
                                        initial_solution={'tag': 'initial'}, checkpoint=checkpoints.append)
         self.assertEqual(report['evaluations'], 9)
@@ -162,7 +163,7 @@ class PayloadSensitivityTests(unittest.TestCase):
         for strategies in ([], ['unknown'], ['ASDS', 'invalid']):
             solve = Mock()
             with self.subTest(strategies=strategies), self.assertRaises(ValueError):
-                compute_sensitivities(self.request(), {'FirstStageIsp': .01},
+                compute_sampled_sensitivities(self.request(), {'FirstStageIsp': .01},
                                       recoveries=strategies, solve=solve)
             solve.assert_not_called()
 
@@ -170,7 +171,7 @@ class PayloadSensitivityTests(unittest.TestCase):
         def solve(candidate, init_guess=None):
             return dict(success=candidate['recovery'] != 'ASDS', payload_mass=10000., return_status='infeasible')
 
-        report = compute_sensitivities(self.request(), {'FirstStageIsp': .01}, solve=solve,
+        report = compute_sampled_sensitivities(self.request(), {'FirstStageIsp': .01}, solve=solve,
                                        recoveries=['ASDS', 'RTLS'])
         self.assertEqual(report['evaluations'], 4)
         self.assertEqual(len(report['rows']), 1)
@@ -185,7 +186,7 @@ class PayloadSensitivityTests(unittest.TestCase):
             cancelled = report['evaluations'] >= 3
 
         solve = Mock(return_value=dict(success=True, payload_mass=10000.))
-        report = compute_sensitivities(self.request(), {'FirstStageIsp': .01}, solve=solve,
+        report = compute_sampled_sensitivities(self.request(), {'FirstStageIsp': .01}, solve=solve,
                                        recoveries=['ASDS', 'RTLS'], checkpoint=checkpoint,
                                        cancel_callback=lambda: cancelled)
         self.assertEqual(solve.call_count, 3)
@@ -199,14 +200,14 @@ class PayloadSensitivityTests(unittest.TestCase):
             with self.subTest(steps=steps):
                 solve = Mock()
                 with self.assertRaises(ValueError):
-                    compute_sensitivities(self.request(), steps, solve=solve)
+                    compute_sampled_sensitivities(self.request(), steps, solve=solve)
                 solve.assert_not_called()
 
     def test_failed_and_nonfinite_solves_never_produce_derivatives(self):
         solve = Mock(side_effect=[{'success': True, 'payload_mass': 10000},
                                   {'success': False, 'payload_mass': 20000, 'return_status': 'Infeasible'},
                                   {'success': True, 'payload_mass': np.nan}])
-        report = compute_sensitivities(self.request(), {'FirstStageIsp': .01}, solve=solve)
+        report = compute_sampled_sensitivities(self.request(), {'FirstStageIsp': .01}, solve=solve)
         self.assertIsNone(report['rows'][0]['derivative'])
         self.assertEqual(report['rows'][0]['status'], 'Failed')
         self.assertEqual(set(report['rows'][0]['errors']), {'minus', 'plus'})
@@ -214,7 +215,7 @@ class PayloadSensitivityTests(unittest.TestCase):
 
     def test_baseline_failure_stops_sweep(self):
         solve = Mock(side_effect=RuntimeError('solver unavailable'))
-        report = compute_sensitivities(self.request(), {'FirstStageIsp': .01}, solve=solve)
+        report = compute_sampled_sensitivities(self.request(), {'FirstStageIsp': .01}, solve=solve)
         self.assertEqual(report['evaluations'], 1)
         self.assertEqual(report['rows'], [])
         self.assertIn('solver unavailable', report['baseline']['error'])
@@ -228,110 +229,34 @@ class PayloadSensitivityTests(unittest.TestCase):
                 cancelled = True
 
         solve = Mock(return_value={'success': True, 'payload_mass': 10000})
-        report = compute_sensitivities(self.request(), {'FirstStageIsp': .01, 'SecondStageIsp': .01},
+        report = compute_sampled_sensitivities(self.request(), {'FirstStageIsp': .01, 'SecondStageIsp': .01},
                                        solve=solve, checkpoint=checkpoint, cancel_callback=lambda: cancelled)
         self.assertEqual(report['evaluations'], 3)
         self.assertEqual(len(report['rows']), 1)
         self.assertEqual(report['rows'][0]['derivative'], 0)
         self.assertIn('Cancelled', report['termination'])
 
-    def test_expendable_supported_factors_use_one_equality_solve(self):
-        def solve(candidate, init_guess=None, sensitivity_parameters=None, sensitivity_method=None):
-            self.assertEqual(sensitivity_parameters, ['SecondStageIsp', 'SecondStage_EmptyMass'])
-            self.assertEqual(sensitivity_method, 'equality')
-            return {'success': True, 'payload_mass': np.array(10000), 'parameter_duals': {
-                'SecondStageIsp': {'payload_sensitivity': 1000., 'equality_dual': 1000.},
-                'SecondStage_EmptyMass': {'payload_sensitivity': -1., 'equality_dual': -1.}}}
-
-        request = self.request()
-        report = compute_reported_sensitivities(
-            request, {'SecondStageIsp': .01, 'SecondStage_EmptyMass': 40}, solve=solve)
-        self.assertEqual(report['evaluations'], 1)
-        self.assertEqual(report['total'], 1)
-        isp, mass = report['rows']
-        self.assertEqual(isp['status'], 'Equality multiplier')
-        self.assertAlmostEqual(isp['derivative'], 1000)
-        self.assertAlmostEqual(isp['delta_payload'], 10)
-        self.assertEqual(mass['status'], 'Equality multiplier')
-        self.assertAlmostEqual(mass['derivative'], -1)
-        self.assertAlmostEqual(mass['delta_payload'], -40)
-        self.assertEqual(expected_sensitivity_evaluations(request, {'SecondStageIsp': .01, 'FirstStageIsp': .01}), 1)
-
-    def test_multiplier_runs_cover_selected_recoveries(self):
-        calls = []
-
-        def solve(candidate, init_guess=None, sensitivity_parameters=None, sensitivity_method=None):
-            calls.append((candidate['recovery'], init_guess))
-            return {'success': True, 'payload_mass': 10000., 'parameter_duals': {
-                'FirstStageIsp': {'payload_sensitivity': 100., 'equality_dual': 100.}}}
-
-        request = self.request()
-        report = compute_reported_sensitivities(
-            request, {'FirstStageIsp': .01}, solve=solve, recoveries=['ASDS', 'RTLS'],
-            initial_solution={'tag': 'initial'})
-        self.assertEqual(report['total'], 2)
-        self.assertEqual(report['evaluations'], 2)
-        self.assertEqual([row['recovery'] for row in report['rows']], ['ASDS', 'RTLS'])
-        self.assertEqual(calls, [('ASDS', None), ('RTLS', None)])
-
-    def test_equality_multiplier_uses_exact_constraint_for_each_recovery(self):
-        calls = []
-
-        def solve(candidate, init_guess=None, sensitivity_parameters=None, sensitivity_method=None):
-            calls.append((candidate['recovery'], sensitivity_parameters, sensitivity_method))
-            return {'success': True, 'payload_mass': 10000., 'parameter_duals': {
-                'FirstStageIsp': {'payload_sensitivity': 120., 'equality_dual': 120.}}}
-
-        report = compute_reported_sensitivities(
-            self.request(), {'FirstStageIsp': .01}, solve=solve,
-            recoveries=['ASDS', 'RTLS'])
-        self.assertEqual(calls, [('ASDS', ['FirstStageIsp'], 'equality'),
-                                 ('RTLS', ['FirstStageIsp'], 'equality')])
-        self.assertEqual(report['evaluations'], 2)
-        self.assertTrue(all(row['status'] == 'Equality multiplier' for row in report['rows']))
-        self.assertTrue(all(row['equality_dual'] == 120. for row in report['rows']))
-
-    def test_launch_limits_use_one_equality_multiplier_solve(self):
-        request = self.request()
-        steps = {name: default_steps(request)[name] for name in LAUNCH_PARAMETERS}
-        self.assertEqual(expected_sensitivity_evaluations(request, steps), 1)
-        calls = []
-
-        def solve(candidate, init_guess=None, sensitivity_parameters=None, sensitivity_method=None):
-            calls.append((sensitivity_parameters, sensitivity_method))
-            return {'success': True, 'payload_mass': 10000., 'parameter_duals': {
-                name: {'payload_sensitivity': float(index), 'equality_dual': float(index)}
-                for index, name in enumerate(LAUNCH_PARAMETERS)}}
-
-        report = compute_reported_sensitivities(request, steps, solve=solve)
-        self.assertEqual(calls, [(list(LAUNCH_PARAMETERS), 'equality')])
-        self.assertEqual(report['evaluations'], 1)
-        self.assertEqual([row['base'] for row in report['rows']],
-                         [parameter_values(request)[name] for name in LAUNCH_PARAMETERS])
-
-    def test_kkt_report_uses_one_solve_and_payload_derivative(self):
-        def solve(candidate, init_guess=None, sensitivity_parameters=None, sensitivity_method=None):
-            self.assertEqual(sensitivity_parameters, ['FirstStage_EmptyMass'])
-            self.assertEqual(sensitivity_method, 'kkt')
-            return {'success': True, 'payload_mass': 10000.,
-                    'kkt_sensitivity': {'outputs': {'payload_kg': [-2.]}}}
-
-        report = compute_reported_sensitivities(
-            self.request(), {'FirstStage_EmptyMass': 20.}, solve=solve,
-            sensitivity_method='kkt')
-        self.assertEqual(report['evaluations'], 1)
-        self.assertEqual(report['rows'][0]['status'], 'KKT')
+    def test_report_reuses_nominal_solve_payload_derivative(self):
+        nominal = {'success': True, 'payload_mass': 10000.,
+                   'sensitivity_derivatives': {'names': ['FirstStage_EmptyMass'],
+                                               'outputs': {'payload_kg': [-2.]}}}
+        report = compute_sensitivities(
+            self.request(), {'FirstStage_EmptyMass': 20.}, initial_solution=nominal)
+        self.assertEqual(report['evaluations'], 0)
+        self.assertEqual(report['total'], 0)
+        self.assertEqual(report['rows'][0]['status'], 'Analytic')
         self.assertEqual(report['rows'][0]['derivative'], -2.)
 
     def test_worker_persists_json_report_and_plot_ranks_signed_changes(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
             (path / 'sensitivity_inputs.json').write_text(json.dumps(dict(
-                base_request=self.request(), steps={'FirstStageIsp': .01})))
-            solve = Mock(return_value={'success': True, 'payload_mass': 10000, 'parameter_duals': {
-                'FirstStageIsp': {'payload_sensitivity': 10000., 'equality_dual': 10000.}}})
-            with patch('PayloadSensitivity._solve_candidate', solve):
-                worker(path)
+                base_request=self.request(), steps={'FirstStageIsp': .01}, method='sensitivity')))
+            with (path / 'initial_solution.pickle').open('wb') as stream:
+                pickle.dump({'success': True, 'payload_mass': 10000,
+                             'sensitivity_derivatives': {'names': ['FirstStageIsp'],
+                                                         'outputs': {'payload_kg': [10000.]}}}, stream)
+            worker(path)
             report = json.loads((path / 'sensitivity_report.json').read_text())
             figure = Figure()
             draw_sensitivities(figure, report)
@@ -344,7 +269,11 @@ class PayloadSensitivityTests(unittest.TestCase):
         app = OptimizationApp.__new__(OptimizationApp)
         app.process = None
         app.selected_case = 0
-        app.cases = [ComparisonCase('Case 1', 'blue', result={'payload_mass': 9000})]
+        request = sensitivity_request(self.request())
+        result = {'success': True, 'payload_mass': 9000,
+                  'sensitivity_derivatives': {'names': ['SecondStageIsp'],
+                                              'outputs': {'payload_kg': [1.]}}}
+        app.cases = [ComparisonCase('Case 1', 'blue', request=request, result=result)]
         app.cases[0].sensitivity_settings = {'SecondStageIsp': .01}
         app.cases[0].sensitivity_recoveries = ['ASDS', 'RTLS']
         app.sensitivity_form_request = Mock(return_value=self.request())
@@ -355,31 +284,25 @@ class PayloadSensitivityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             app.output_root = Path(directory)
             with patch('OptimizationGUI.subprocess.Popen', return_value=Mock()) as popen:
-                app.run_sensitivities()
-            submitted = json.loads((app.run_dir / 'sensitivity_inputs.json').read_text())
-            self.assertEqual(submitted['method'], 'equalities')
-            self.assertEqual(app.sensitivity_total, 2)
-            app.log_stream.close()
-            app.process = None
-            with patch('OptimizationGUI.subprocess.Popen', return_value=Mock()):
                 app.run_sensitivities(method='samples')
-            sampled = json.loads((app.run_dir / 'sensitivity_inputs.json').read_text())
-            self.assertEqual(sampled['method'], 'samples')
+            submitted = json.loads((app.run_dir / 'sensitivity_inputs.json').read_text())
+            self.assertEqual(submitted['method'], 'samples')
             self.assertEqual(app.sensitivity_total, 6)
             app.log_stream.close()
             app.process = None
+            app.cases[0].sensitivity_recoveries = [request['recovery']]
             with patch('OptimizationGUI.subprocess.Popen', return_value=Mock()):
-                app.run_sensitivities(method='kkt')
-            kkt = json.loads((app.run_dir / 'sensitivity_inputs.json').read_text())
-            self.assertEqual(kkt['method'], 'kkt')
-            self.assertEqual(app.sensitivity_total, 2)
+                app.run_sensitivities()
+            sensitivity = json.loads((app.run_dir / 'sensitivity_inputs.json').read_text())
+            self.assertEqual(sensitivity['method'], 'sensitivity')
+            self.assertEqual(app.sensitivity_total, 0)
             self.assertEqual(submitted['base_request']['payload_mass_predefined'], -1)
             self.assertEqual(submitted['recoveries'], ['ASDS', 'RTLS'])
             self.assertEqual(submitted['base_request']['target_orbit'], self.request()['target_orbit'])
-            self.assertEqual(app.cases[0].result, {'payload_mass': 9000})
+            self.assertEqual(app.cases[0].result, result)
             self.assertEqual(app.job_kind, 'sensitivity')
             self.assertIn('PayloadSensitivity.py', popen.call_args.args[0][1])
-            self.assertEqual(app.notebook.select.call_count, 3)
+            self.assertEqual(app.notebook.select.call_count, 2)
             app.log_stream.close()
 
 

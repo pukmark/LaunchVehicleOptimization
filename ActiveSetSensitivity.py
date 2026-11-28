@@ -67,7 +67,7 @@ def active_set_sensitivity(opti, solution, theta, names, outputs=None,
     jacobian = constraint_jacobian[active, :]
     parameter_jacobian = (constraint_parameter - bound_parameter)[active, :]
 
-    dz, linear_residual = _solve_kkt_system(
+    dz, linear_residual = _solve_sensitivity_system(
         hessian_value, jacobian, mixed, parameter_jacobian, state_count)
     chain = objective_state @ dz + objective_parameter
     envelope = lam_g.reshape(1, -1) @ (constraint_parameter - bound_parameter) + objective_parameter
@@ -115,7 +115,7 @@ def _evaluate_derivatives(decision, constraints, objective, theta, outputs,
             (('output_parameter', name), ca.jacobian(expression, theta)),
         ])
     evaluate = ca.Function(
-        'kkt_derivatives', [decision, multiplier, theta],
+        'active_set_derivatives', [decision, multiplier, theta],
         [expression for _, expression in expressions])
     values = evaluate(x_value, multiplier_value, theta_value)
     return {key: value for (key, _), value in zip(expressions, values)}
@@ -141,20 +141,20 @@ def _select_active_constraints(g_value, lower, upper, multipliers,
     }
 
 
-def _solve_kkt_system(hessian, constraint_jacobian, mixed,
-                      constraint_parameter, state_count):
+def _solve_sensitivity_system(hessian, constraint_jacobian, mixed,
+                              constraint_parameter, state_count):
     """Solve one differentiated KKT system for all parameter columns."""
     constraint_count = constraint_jacobian.shape[0]
-    kkt = sparse.bmat(
+    system = sparse.bmat(
         [[hessian, constraint_jacobian.T],
          [constraint_jacobian, sparse.csc_matrix((constraint_count, constraint_count))]],
         format='csc')
     rhs = -np.vstack([mixed, constraint_parameter])
-    factorization = splu(kkt)
+    factorization = splu(system)
     columns = [factorization.solve(np.ascontiguousarray(rhs[:, column]))
                for column in range(rhs.shape[1])]
     primal_dual = np.column_stack(columns)
-    residual = kkt @ primal_dual - rhs
+    residual = system @ primal_dual - rhs
     scale = max(1.0, float(np.max(np.abs(rhs))))
     return primal_dual[:state_count, :], float(np.max(np.abs(residual)) / scale)
 
