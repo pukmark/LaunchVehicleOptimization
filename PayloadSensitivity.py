@@ -69,7 +69,7 @@ def default_steps(request):
     steps = {name: (.01 * request['dispersion'][name] if name in MULTIPLIERS else
                    .01 * masses[name] if name in masses else
                    100. if name == 'LaunchAltDelta' else .001)
-            for name in asdict(DispesrionFactorsType())}
+            for name in asdict(DispesrionFactorsType()) if name != 'AtmosphereDensity'}
     steps.update({name: .01 * value if value > 0 else 100.
                   for name, value in parameter_values(request).items() if name in LAUNCH_PARAMETERS})
     return steps
@@ -91,7 +91,7 @@ def validate_steps(request, steps):
     values = parameter_values(request)
     parameter_request = _parameter_request(request, steps)
     for name, value in steps.items():
-        if name not in values:
+        if name == 'AtmosphereDensity' or name not in values:
             raise ValueError(f'Unknown sensitivity parameter: {name}')
         try:
             step = float(value)
@@ -110,8 +110,43 @@ def validate_steps(request, steps):
     return parsed
 
 
-def compute_sensitivities(base_request, steps, *, solve=None, initial_solution=None,
+def compute_sensitivities(base_request, steps, *, initial_solution=None,
                           checkpoint=None, cancel_callback=None, recoveries=None):
+    """Read payload derivatives stored by the nominal sensitivity-enabled solve."""
+    request = sensitivity_request(base_request)
+    steps = validate_steps(request, steps)
+    strategies = validate_recoveries(request, recoveries)
+    if strategies != [request['recovery']]:
+        raise ValueError('Sensitivity uses the nominal solve recovery strategy only.')
+    if not initial_solution or not initial_solution.get('success'):
+        raise ValueError('Run the nominal maximum-payload case before computing sensitivities.')
+
+    derivative_report = initial_solution.get('sensitivity_derivatives') or {}
+    derivatives = derivative_report.get('outputs', {}).get('payload_kg')
+    error = derivative_report.get('error') if derivatives is None else None
+    by_name = dict(zip(derivative_report.get('names', ()), derivatives or ()))
+    payload = float(np.asarray(initial_solution['payload_mass']).item())
+    values = parameter_values(request)
+    rows = []
+    for name, step in steps.items():
+        derivative = None if name not in by_name else float(by_name[name])
+        rows.append(dict(parameter=name, base=values[name], step=step,
+                         minus_payload=None, plus_payload=None, derivative=derivative,
+                         delta_payload=None if derivative is None else derivative * step,
+                         percent=None if derivative is None else 100 * derivative * step / payload,
+                         status='Failed' if derivative is None else 'Analytic',
+                         errors={'sensitivity': error or 'Sensitivity unavailable'} if derivative is None else {}))
+    report = dict(request=request, steps=steps, baseline=dict(payload=payload, error=error),
+                  rows=rows, evaluations=0, total=0,
+                  termination=('Complete with failed parameters'
+                               if any(row['errors'] for row in rows) else 'Complete'))
+    if checkpoint:
+        checkpoint(deepcopy(report))
+    return report
+
+
+def compute_sampled_sensitivities(base_request, steps, *, solve=None, initial_solution=None,
+                                  checkpoint=None, cancel_callback=None, recoveries=None):
     """Hold all other settings fixed and estimate d(max payload)/d(parameter).
 
     Failed optimizations never contribute to a derivative. Each perturbed solve
@@ -208,12 +243,15 @@ def compute_sensitivities(base_request, steps, *, solve=None, initial_solution=N
     return report
 
 
-def _compute_recoveries(request, steps, strategies, **options):
+def _compute_recoveries(request, steps, strategies, *, run=None, total_per_strategy=None, **options):
+    run = run or compute_sampled_sensitivities
+    if total_per_strategy is None:
+        total_per_strategy = 1 + 2 * len(steps)
     checkpoint = options.pop('checkpoint')
     cancel = options.get('cancel_callback')
     initial = options.pop('initial_solution')
     report = dict(request=request, steps=steps, recoveries=strategies, runs=[], rows=[],
-                  baseline=None, evaluations=0, total=len(strategies) * (1 + 2 * len(steps)),
+                  baseline=None, evaluations=0, total=len(strategies) * total_per_strategy,
                   termination='Running')
     for strategy in strategies:
         if cancel and cancel():
@@ -228,8 +266,8 @@ def _compute_recoveries(request, steps, strategies, **options):
             if checkpoint:
                 checkpoint(deepcopy(report))
 
-        compute_sensitivities(request, steps, recoveries=[strategy], checkpoint=publish,
-                              initial_solution=initial if strategy == request['recovery'] else None, **options)
+        run(request, steps, recoveries=[strategy], checkpoint=publish,
+            initial_solution=initial if strategy == request['recovery'] else None, **options)
     report['termination'] = ('Cancelled; partial results' if cancel and cancel() else
                              'Complete with failed strategies or parameters'
                              if any(run['termination'] != 'Complete' for run in report['runs']) else 'Complete')
@@ -267,8 +305,12 @@ def worker(directory):
         _atomic_json(directory / 'sensitivity_report.json', report)
         print(f"Sensitivity solve {report['evaluations']}/{report['total']} · {report['termination']}", flush=True)
 
-    compute_sensitivities(**settings, initial_solution=initial, checkpoint=checkpoint,
-                          cancel_callback=lambda: (directory / 'CANCEL').exists())
+    method = settings.pop('method', 'sensitivity')
+    if method not in {'samples', 'sensitivity'}:
+        raise ValueError(f'Unknown sensitivity method: {method}')
+    run = compute_sampled_sensitivities if method == 'samples' else compute_sensitivities
+    run(**settings, initial_solution=initial, checkpoint=checkpoint,
+        cancel_callback=lambda: (directory / 'CANCEL').exists())
 
 
 if __name__ == '__main__':

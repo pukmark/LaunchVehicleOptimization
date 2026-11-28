@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from copy import deepcopy
 import hashlib
 import json
@@ -10,6 +10,7 @@ import numpy as np
 import casadi as ca
 from scipy.optimize import least_squares, minimize_scalar
 import Atmosphere_Type as Atm_Type
+from ActiveSetSensitivity import active_set_sensitivity
 import LV_Type_scaled as LV_Type
 import LV_Plot as LVp
 import pickle
@@ -316,8 +317,14 @@ class InitialGuessConstraintDiagnostics:
 
     def residuals(self, phase):
         if phase not in self.score_functions:
-            self.score_functions[phase] = self.residual_function([phase], [self.opti.x])
+            arguments = [self.opti.x]
+            if self.opti.p.numel():
+                arguments.append(self.opti.p)
+            self.score_functions[phase] = self.residual_function([phase], arguments)
         initial = self.opti.debug.value(self.opti.x, self.opti.initial())
+        if self.opti.p.numel():
+            return np.asarray(self.score_functions[phase](
+                initial, self.opti.debug.value(self.opti.p))).reshape(-1)
         return np.asarray(self.score_functions[phase](initial)).reshape(-1)
 
     def add(self, phase, name, constraint, scale=1., unit='dimensionless', components=None, squared=False):
@@ -428,6 +435,113 @@ class VLType(PythonMsg):
     launch_site: dict = field(default=None)
 
 @dataclass
+class _SensitivityParameters:
+    """Fixed Opti parameters used for differentiated sensitivity."""
+
+    LAUNCH_LIMITS = ('FirstStage_MaxDynamicPressure', 'Booster_MaxDynamicPressure',
+                     'FirstStage_StageSeparationMaxDynamicPressure',
+                     'FairingSeparationAltitude', 'Payload_Max_acc')
+    SUPPORTED = ({item.name for item in fields(LV_Type.DispesrionFactorsType)} - {'AtmosphereDensity'}) | set(LAUNCH_LIMITS)
+
+    def __init__(self, opti, dispersion, names, launch_limits=None):
+        self.opti = opti
+        self.rows = {}
+        self.names = list(names or [])
+        self.physical_isp = None
+        unknown = set(self.names) - self.SUPPORTED
+        if unknown:
+            raise ValueError(f'Unknown sensitivity parameters: {sorted(unknown)}')
+        if len(set(self.names)) != len(self.names):
+            raise ValueError('Select distinct sensitivity parameters.')
+        for name in self.names:
+            if name in self.LAUNCH_LIMITS and (launch_limits is None or name not in launch_limits):
+                raise ValueError(f'Missing nominal launch limit: {name}')
+            nominal = float(launch_limits[name] if name in self.LAUNCH_LIMITS else getattr(dispersion, name))
+            if not np.isfinite(nominal):
+                raise ValueError(f'Invalid nominal value for {name}.')
+            parameter = opti.parameter()
+            opti.set_value(parameter, nominal)
+            self.rows[name] = {'variable': parameter, 'nominal': nominal}
+        self.theta = ca.vertcat(*[self.rows[name]['variable'] for name in self.names]) if self.names else ca.MX()
+
+    @property
+    def active(self):
+        return bool(self.rows)
+
+    def factor(self, dispersion, name):
+        row = self.rows.get(name)
+        if row is None:
+            return float(getattr(dispersion, name))
+        return row['variable']
+
+    def limit(self, name, nominal):
+        row = self.rows.get(name)
+        return float(nominal) if row is None else row['variable']
+
+    def scale(self, name):
+        """Multiplier relative to the value already stored on the vehicle."""
+        row = self.rows.get(name)
+        if row is None:
+            return 1.0
+        return row['variable'] / row['nominal']
+
+    def masses(self, configuration, dispersion):
+        """Stack and stage masses from the same dispersion rules as the vehicle builder."""
+        base = LV_Type.VLType()
+        base.ApplyVehicleConfiguration(configuration)
+        ratio2 = base.EmptySecondStageMass / base.SecondStagePropellentMass
+        total = base.FirstStagePropellentMass + base.SecondStagePropellentMass
+        partition = base.FirstStagePropellentMass / total + self.factor(dispersion, 'StagePartitionDelta')
+        prop1 = partition * total + self.factor(dispersion, 'FirstStage_PropMass')
+        prop2 = (1 - partition) * total + self.factor(dispersion, 'SecondStage_PropMass')
+        empty1 = (base.EmptyFirstStageMass / base.FirstStagePropellentMass) * partition * total
+        empty1 = empty1 + self.factor(dispersion, 'FirstStage_EmptyMass')
+        empty2 = ratio2 * (1 - partition) * total + self.factor(dispersion, 'SecondStage_EmptyMass')
+        return {'stack': empty1 + empty2 + prop1 + prop2 + base.FairingMass,
+                'second_full': empty2 + prop2 + base.FairingMass,
+                'second_empty': empty2,
+                'first_empty': empty1}
+
+    def launch_altitude(self, dispersed_altitude, dispersion):
+        if 'LaunchAltDelta' not in self.rows:
+            return dispersed_altitude
+        return dispersed_altitude - float(dispersion.LaunchAltDelta) + self.rows['LaunchAltDelta']['variable']
+
+    def booster_parameters(self):
+        return ca.vertcat(self.scale('FirstStageCx0'), self.scale('FirstStageThrust'),
+                          self.scale('FirstStageIsp'))
+
+    def return_parameters(self):
+        return ca.vertcat(self.scale('BoosterStageCx0'), self.scale('FirstStageThrust'),
+                          self.scale('FirstStageIsp'))
+
+    def boostback_parameters(self):
+        return ca.vertcat(self.scale('FirstStageThrust'), self.scale('FirstStageIsp'))
+
+    def bind_second_stage_isp(self, vacuum_isp):
+        """Physical vacuum specific impulse for a selected parameter."""
+        row = self.rows.get('SecondStageIsp')
+        if row is None:
+            self.physical_isp = None
+            return None
+        self.physical_isp = float(vacuum_isp) * (row['variable'] / row['nominal'])
+        return self.physical_isp
+
+    @staticmethod
+    def partition_rates(vehicle, dispersion):
+        propellant = [float(vehicle.FirstStagePropellentMass) - float(dispersion.FirstStage_PropMass),
+                      float(vehicle.SecondStagePropellentMass) - float(dispersion.SecondStage_PropMass)]
+        dry = [float(vehicle.EmptyFirstStageMass) - float(dispersion.FirstStage_EmptyMass),
+               float(vehicle.EmptySecondStageMass) - float(dispersion.SecondStage_EmptyMass)]
+        ratio = [dry[index] / propellant[index] for index in (0, 1)]
+        total = sum(propellant)
+        return {'stack': (ratio[0] - ratio[1]) * total,
+                'second_full': -(1.0 + ratio[1]) * total,
+                'second_empty': -ratio[1] * total,
+                'first_empty': ratio[0] * total}
+
+
+
 class LV_Optimization(VLType):
     def __init__(self, ScenarioDispersion: LV_Type.DispesrionFactorsType, 
                          LV_Configuration: int = 1, launch_site=None):
@@ -454,7 +568,8 @@ class LV_Optimization(VLType):
                          init_guess = None,
                          ipopt_options = None,
                          output_dir = 'Results',
-                         initial_guess_diagnostics: bool = True):
+                         initial_guess_diagnostics: bool = True,
+                         compute_sensitivities=True):
         if RecoveryStrategy not in {'EXP', 'ASDS', 'RTLS'}:
             raise ValueError(f'Unknown recovery strategy: {RecoveryStrategy}')
         if init_guess is None:
@@ -470,10 +585,9 @@ class LV_Optimization(VLType):
                 init_guess['u4_reentry'] = float(np.asarray(init_guess['u4_reentry']).item()) * self.rocket_return.scaleU[0]
 
         Target_Orbit = dict(Target_Orbit)
-        
+
         Target_Orbit["a"] = 0.5 * (Target_Orbit["apogee"] + Target_Orbit["perigee"]) # semi-major axis
         Target_Orbit["e"] = (Target_Orbit["apogee"] - Target_Orbit["perigee"]) / (Target_Orbit["apogee"] + Target_Orbit["perigee"]) # eccentricity    
-
 
         if RecoveryStrategy == 'EXP':
             LV_plot = LVp.LV_plot(self.booster, self.eci, None, None)
@@ -484,6 +598,12 @@ class LV_Optimization(VLType):
 
         # define the optimization problem
         opti = ca.Opti()
+        launch_limits = {name: float(getattr(self.booster, name))
+                         for name in _SensitivityParameters.LAUNCH_LIMITS}
+        sensitivity_names = (sorted(_SensitivityParameters.SUPPORTED)
+                             if compute_sensitivities and payload_mass_predefined <= 0 else [])
+        lifted = _SensitivityParameters(opti, self.ScenarioDispersion, sensitivity_names, launch_limits)
+        lifted.bind_second_stage_isp(self.eci.SecondStage_Vac_Isp)
         diagnostics = InitialGuessConstraintDiagnostics(opti, enabled=initial_guess_diagnostics)
         local_components = ('x', 'z', 'vx', 'vz', 'mass')
         local_units = ('m', 'm', 'm/s', 'm/s', 'kg')
@@ -512,15 +632,87 @@ class LV_Optimization(VLType):
         LaunchAz = opti.variable(1)
 
         payload_mass = payload_mass_scaled * self.booster.scaleX[4]
+        if lifted.active:
+            dispersed = lifted.masses(self.LV_Configuration, self.ScenarioDispersion)
+            stack_mass = dispersed['stack']
+            second_full = dispersed['second_full']
+            second_empty = dispersed['second_empty']
+            first_empty = dispersed['first_empty']
+        else:
+            stack_mass = self.booster.LV_total_mass
+            second_full = self.eci.SecondStage_FullMass
+            second_empty = self.eci.SecondStage_EmptyMass
+            first_empty = self.eci.EmptyFirstStageMass
+        launch_altitude = lifted.launch_altitude(self.booster.LaunchAltitude, self.ScenarioDispersion)
+        sl_thrust = self.booster.FirstStage_SL_Thrust * lifted.scale('FirstStageThrust')
+        sl_isp = self.booster.FirstStage_SL_Isp * lifted.scale('FirstStageIsp')
+        booster_parameters = lifted.booster_parameters()
+        second_stage_thrust = lifted.scale('SecondStageThrust')
+        ascent_q_limit = lifted.limit('FirstStage_MaxDynamicPressure', self.booster.FirstStage_MaxDynamicPressure)
+        separation_q_limit = lifted.limit('FirstStage_StageSeparationMaxDynamicPressure',
+                                          self.booster.FirstStage_StageSeparationMaxDynamicPressure)
+        return_q_limit = lifted.limit('Booster_MaxDynamicPressure', self.rocket_return.Booster_MaxDynamicPressure)
+        fairing_altitude = lifted.limit('FairingSeparationAltitude', self.eci.FairingSeparationAltitude)
+        payload_acc_limit = lifted.limit('Payload_Max_acc', self.booster.Payload_Max_acc)
+
+        def eci_step(state, control, step):
+            if not lifted.active:
+                return self.eci.dynamics_kp1(state, control, step)
+            isp = self.eci.SecondStage_Vac_Isp if lifted.physical_isp is None else lifted.physical_isp
+            return self.eci.dynamics_kp1_p(state, control, step, isp, second_stage_thrust)
+
+        def booster_step(state, control, step):
+            if not lifted.active:
+                return self.booster.dynamics_kp1(state, control, step)
+            return self.booster.dynamics_kp1_p(state, control, step, booster_parameters)
+
+        def booster_pressure(state):
+            if not lifted.active:
+                return self.booster.dynamic_pressure_fun(state)
+            return self.booster.dynamic_pressure_p(state, booster_parameters)
+
+        def booster_acceleration(state, control):
+            if not lifted.active:
+                return self.booster.specific_acc_fun(state, control)
+            return self.booster.specific_acc_p(state, control, booster_parameters)
+
+        def second_stage_acceleration(state, control):
+            if not lifted.active:
+                return self.eci.specific_acc_fun(state, control)
+            return self.eci.specific_acc_p(state, control, second_stage_thrust)
+
+        def return_step(state, control, step, substeps):
+            if not lifted.active:
+                if substeps == 50:
+                    return self.rocket_return.dynamics_kp1_M50(state, control, step)
+                if substeps == 20:
+                    return self.rocket_return.dynamics_kp1_M20(state, control, step)
+                return self.rocket_return.dynamics_kp1(state, control, step)
+            parameters = lifted.return_parameters()
+            if substeps == 50:
+                return self.rocket_return.dynamics_kp1_M50_p(state, control, step, parameters)
+            if substeps == 20:
+                return self.rocket_return.dynamics_kp1_M20_p(state, control, step, parameters)
+            return self.rocket_return.dynamics_kp1_p(state, control, step, parameters)
+
+        def return_pressure(state):
+            if not lifted.active:
+                return self.rocket_return.dynamic_pressure_fun(state)
+            return self.rocket_return.dynamic_pressure_p(state, lifted.return_parameters())
+
+        def return_heat(state):
+            if not lifted.active:
+                return self.rocket_return.heat_flux_fun(state)
+            return self.rocket_return.heat_flux_p(state, lifted.return_parameters())
 
         # Set the initial state
         init_time = 5.0
-        init_acc = self.booster.FirstStage_SL_Thrust / (self.booster.LV_total_mass + payload_mass) - self.booster.g0 * (self.booster.R0 / (self.booster.R0 + self.booster.LaunchAltitude))**2
+        init_acc = sl_thrust / (stack_mass + payload_mass) - self.booster.g0 * (self.booster.R0 / (self.booster.R0 + launch_altitude))**2
         init_vz = init_acc * init_time
         init_vx = 0.0
-        init_z = 0.5 * init_acc * init_time**2 + self.booster.LaunchAltitude
+        init_z = 0.5 * init_acc * init_time**2 + launch_altitude
         init_x = 0.0
-        init_m = self.booster.LV_total_mass + payload_mass - (self.booster.FirstStage_SL_Thrust / (self.booster.FirstStage_SL_Isp * self.booster.g0)) * init_time
+        init_m = stack_mass + payload_mass - (sl_thrust / (sl_isp * self.booster.g0)) * init_time
 
         diagnostics.add(phase1, 'Initial state',
                         x1[:,0] == self.booster.scale_x(ca.vertcat(init_x, init_z, init_vx, init_vz, init_m)),
@@ -531,7 +723,7 @@ class LV_Optimization(VLType):
         for k in range(self.booster.N):
             # set the dynamics
             diagnostics.add(phase1, f'Dynamics k={k} → {k+1}',
-                            x1[:,k+1] == self.booster.dynamics_kp1(x1[:,k], u1[:,k], dt1),
+                            x1[:,k+1] == booster_step(x1[:,k], u1[:,k], dt1),
                             self.booster.scaleX, local_units, local_components)
             # set the thrust constraints
             diagnostics.add(phase1, f'Thrust factor upper bound k={k}', u1[0,k] <= 1.0)
@@ -541,26 +733,26 @@ class LV_Optimization(VLType):
 
             # set the state constraints
             uk = self.booster.unscale_u(u1[:,k])
-            q = self.booster.dynamic_pressure_fun(x1[:,k])
+            q = booster_pressure(x1[:,k])
 
-            diagnostics.add(phase1, f'Dynamic pressure k={k}', q/self.booster.FirstStage_MaxDynamicPressure <= 1.0,
+            diagnostics.add(phase1, f'Dynamic pressure k={k}', q/ascent_q_limit <= 1.0,
                             scale=self.booster.FirstStage_MaxDynamicPressure / 1000., unit='kPa')
             diagnostics.add(phase1, f'Absolute dynamic pressure × angle k={k}',
                             (uk[1] * q / self.booster.FirstStage_MaxQdynAlpha)**2 <= 1.0,
                             scale=self.booster.FirstStage_MaxQdynAlpha / 1000., unit='kPa·rad', squared=True)
             diagnostics.add(phase1, f'Payload acceleration k={k}',
-                            self.booster.specific_acc_fun(x1[:,k], u1[:,k])/self.booster.Payload_Max_acc <= 1.0,
+                            booster_acceleration(x1[:,k], u1[:,k])/payload_acc_limit <= 1.0,
                             scale=self.booster.Payload_Max_acc, unit='m/s²')
 
         # set the final state constraints    
         x1f = self.booster.unscale_x(x1[:,self.booster.N])
-        q1f = self.booster.dynamic_pressure_fun(x1[:,self.booster.N])
+        q1f = booster_pressure(x1[:,self.booster.N])
         diagnostics.add(phase1, 'Separation dynamic pressure',
-                        q1f/self.booster.FirstStage_StageSeparationMaxDynamicPressure <= 1.0,
+                        q1f/separation_q_limit <= 1.0,
                         scale=self.booster.FirstStage_StageSeparationMaxDynamicPressure / 1000., unit='kPa')
         if RecoveryStrategy == 'EXP':
             diagnostics.add(phase1, 'Final mass lower bound',
-                            x1[4,self.booster.N] >= (self.eci.EmptyFirstStageMass + self.eci.SecondStage_FullMass + payload_mass) / self.booster.scaleX[4],
+                            x1[4,self.booster.N] >= (first_empty + second_full + payload_mass) / self.booster.scaleX[4],
                             self.booster.scaleX[4], 'kg')
 
         # Phase 2 - Second Stage, before fairing separation (if needed)
@@ -572,17 +764,21 @@ class LV_Optimization(VLType):
         diagnostics.add(phase2, 'Time step lower bound', dt2 >= 0.1/self.eci.scaleT, self.eci.scaleT, 's')
         diagnostics.add(phase2, 'Launch azimuth lower bound', LaunchAz >= -np.pi/2, 180. / np.pi, 'deg')
         diagnostics.add(phase2, 'Launch azimuth upper bound', LaunchAz <= np.pi/2, 180. / np.pi, 'deg')
-        eci_pos, eci_vel = self.eci.local_to_eci_func(ca.vertcat(x1f[0], 0.0, x1f[1]), ca.vertcat(x1f[2], 0.0, x1f[3]), LaunchAz)
-        x2_init = ca.vertcat(eci_pos, eci_vel, self.eci.SecondStage_FullMass + payload_mass)
+        if lifted.active:
+            eci_pos, eci_vel = self.eci.local_to_eci_p(
+                ca.vertcat(x1f[0], 0.0, x1f[1]), ca.vertcat(x1f[2], 0.0, x1f[3]), LaunchAz, launch_altitude)
+        else:
+            eci_pos, eci_vel = self.eci.local_to_eci_func(ca.vertcat(x1f[0], 0.0, x1f[1]), ca.vertcat(x1f[2], 0.0, x1f[3]), LaunchAz)
+        x2_init = ca.vertcat(eci_pos, eci_vel, second_full + payload_mass)
         x2_beforeCoast = self.eci.scale_x(x2_init)
-        x2_afterCoast = self.eci.dynamics_kp1(x2_beforeCoast, 1e-8*np.ones((self.eci.nu,)), self.eci.SecondStage_CoastTimeAfterSep / self.eci.scaleT)
+        x2_afterCoast = eci_step(x2_beforeCoast, 1e-8*np.ones((self.eci.nu,)), self.eci.SecondStage_CoastTimeAfterSep / self.eci.scaleT)
         
         diagnostics.add(phase2, 'Initial state after coast', x2[:,0] == x2_afterCoast,
                         self.eci.scaleX, eci_units, eci_components)
         for k in range(self.eci.N[0]):
             # set the dynamics
             diagnostics.add(phase2, f'Dynamics k={k} → {k+1}',
-                            x2[:,k+1] == self.eci.dynamics_kp1(x2[:,k], u2[:,k], dt2),
+                            x2[:,k+1] == eci_step(x2[:,k], u2[:,k], dt2),
                             self.eci.scaleX, eci_units, eci_components)
             # set the thrust constraints
             diagnostics.add(phase2, f'Thrust norm upper bound k={k}', ca.norm_2(u2[:,k]) <= 1.0)
@@ -590,7 +786,7 @@ class LV_Optimization(VLType):
 
         # set the final state constraints
         diagnostics.add(phase2, 'Fairing separation altitude',
-                        self.eci.eci_to_alt(self.eci.unscale_x(x2[:,self.eci.N[0]]))/self.eci.FairingSeparationAltitude >= 1.0,
+                        self.eci.eci_to_alt(self.eci.unscale_x(x2[:,self.eci.N[0]]))/fairing_altitude >= 1.0,
                         self.eci.FairingSeparationAltitude, 'm')
 
         ## phase 3 - Second Stage, after fairing separation
@@ -605,24 +801,30 @@ class LV_Optimization(VLType):
         for k in range(self.eci.N[1]):
             # set the dynamics
             diagnostics.add(phase3, f'Dynamics k={k} → {k+1}',
-                            x3[:,k+1] == self.eci.dynamics_kp1(x3[:,k], u3[:,k], dt3),
+                            x3[:,k+1] == eci_step(x3[:,k], u3[:,k], dt3),
                             self.eci.scaleX, eci_units, eci_components)
             # set the thrust constraints
             diagnostics.add(phase3, f'Thrust norm upper bound k={k}', ca.norm_2(u3[:,k]) <= 1.0)
             diagnostics.add(phase3, f'Thrust norm lower bound k={k}', ca.norm_2(u3[:,k]) >= self.eci.SecondStage_MinThrust_Factor)
             diagnostics.add(phase3, f'Payload acceleration k={k}',
-                            self.eci.specific_acc_fun(x3[:,k], u3[:,k])/self.booster.Payload_Max_acc <= 1.0,
+                            second_stage_acceleration(x3[:,k], u3[:,k])/payload_acc_limit <= 1.0,
                             self.booster.Payload_Max_acc, 'm/s²')
 
         # Default: parking orbit plus a later-burn propellant reserve. Callers
         # may request direct injection into the supplied deployment orbit.
         x3f = self.eci.unscale_x(x3[:,self.eci.N[1]])
         direct_injection = bool(Target_Orbit.get('direct_injection', False))
-        maneuver = None if direct_injection else add_final_maneuver(opti, diagnostics, self.eci, x3f, Target_Orbit, phase3)
+        saved_isp = self.eci.SecondStage_Vac_Isp
+        try:
+            if lifted.physical_isp is not None:
+                self.eci.SecondStage_Vac_Isp = lifted.physical_isp
+            maneuver = None if direct_injection else add_final_maneuver(opti, diagnostics, self.eci, x3f, Target_Orbit, phase3)
+        finally:
+            self.eci.SecondStage_Vac_Isp = saved_isp
         extra_variables = [] if maneuver is None else list(maneuver['variables'])
         propellent_mass_for_final_dv = ca.MX(0.) if direct_injection else maneuver['reserve']
 
-        x3f_minmass_scaled = (self.eci.SecondStage_EmptyMass + payload_mass + propellent_mass_for_final_dv) / self.eci.scaleX[6]
+        x3f_minmass_scaled = (second_empty + payload_mass + propellent_mass_for_final_dv) / self.eci.scaleX[6]
         diagnostics.add(phase3, 'Final mass including orbit-burn reserve',
                         x3[6,self.eci.N[1]] >= x3f_minmass_scaled, self.eci.scaleX[6], 'kg')
         if direct_injection:
@@ -641,11 +843,14 @@ class LV_Optimization(VLType):
             reentry_altitude_min = 70000.
             reentry_thrust_max = 0.8
             landing_thrust_max = 1./3.
-            landing_thrust_min = (0.75/3. * self.rocket_return.EmptyFirstStageMass
-                                  * self.rocket_return.g0/self.rocket_return.scaleU[0])
+            numeric_landing_min = (0.75/3. * self.rocket_return.EmptyFirstStageMass
+                                   * self.rocket_return.g0 / self.rocket_return.scaleU[0])
+            landing_thrust_min = (numeric_landing_min * first_empty / self.rocket_return.EmptyFirstStageMass
+                                  / lifted.scale('FirstStageThrust'))
             if self.rocket_return.FirstStage_MinThrust_Factor > reentry_thrust_max:
                 raise ValueError('Reentry minimum thrust exceeds the permitted maximum of 0.6.')
-            if landing_thrust_min > landing_thrust_max:
+            # The lifted limit is symbolic; validate its nominal value here.
+            if numeric_landing_min > landing_thrust_max:
                 raise ValueError('Landing minimum thrust exceeds the permitted maximum of 1/3.')
             if RecoveryStrategy == 'RTLS':
                 dt4_boostback = opti.variable(1)
@@ -677,27 +882,30 @@ class LV_Optimization(VLType):
                             self.rocket_return.scaleT, 's')
 
             # Set the initial state
-            x4_init_unscaled = ca.vertcat(x1f[0:4], x1f[4] - (self.eci.SecondStage_FullMass + payload_mass))
+            x4_init_unscaled = ca.vertcat(x1f[0:4], x1f[4] - (second_full + payload_mass))
             
             # Boostback phase and ballistic phase
             if RecoveryStrategy == 'RTLS':
                 diagnostics.add(separation, 'Initial state', x4_0 == self.boostback.scale_x(x4_init_unscaled),
                                 self.boostback.scaleX, local_units, local_components)
                 x4_afterCoast = _boostback_coast(self.boostback, x4_0)
-
+                boostback_step = (self.boostback.dynamics_kp1_M20_p(x4_afterCoast, u4_boostback, dt4_boostback,
+                                                                  lifted.boostback_parameters())
+                                  if lifted.active else
+                                  self.boostback.dynamics_kp1_M20(x4_afterCoast, u4_boostback, dt4_boostback))
                 diagnostics.add(boostback, 'Dynamics',
-                                x4_boostback == self.boostback.dynamics_kp1_M20(x4_afterCoast, u4_boostback, dt4_boostback),
+                                x4_boostback == boostback_step,
                                 self.boostback.scaleX, local_units, local_components)
                 diagnostics.add(boostback, 'Thrust norm upper bound', ca.norm_2(u4_boostback) <= 1.0)
 
                 diagnostics.add(ballistic, 'Dynamics',
-                                x4_before_reentry == self.rocket_return.dynamics_kp1_M50(self.rocket_return.scale_x(self.boostback.unscale_x(x4_boostback)), 0, dt4_ballistic),
+                                x4_before_reentry == return_step(self.rocket_return.scale_x(self.boostback.unscale_x(x4_boostback)), 0, dt4_ballistic, 50),
                                 self.rocket_return.scaleX, local_units, local_components)
             else:
                 diagnostics.add(separation, 'Initial state', x4_0 == self.rocket_return.scale_x(x4_init_unscaled),
                                 self.rocket_return.scaleX, local_units, local_components)
                 diagnostics.add(ballistic, 'Dynamics',
-                                x4_before_reentry == self.rocket_return.dynamics_kp1_M50(x4_0, 0, dt4_ballistic),
+                                x4_before_reentry == return_step(x4_0, 0, dt4_ballistic, 50),
                                 self.rocket_return.scaleX, local_units, local_components)
             diagnostics.add(ballistic, 'Reentry start altitude lower bound',
                             self.rocket_return.local_to_alt(self.rocket_return.unscale_x(x4_before_reentry))/reentry_altitude_min >= 1.0,
@@ -705,7 +913,7 @@ class LV_Optimization(VLType):
 
             # rentry burn
             diagnostics.add(reentry, 'Dynamics',
-                            x4_after_reentryburn == self.rocket_return.dynamics_kp1_M20(x4_before_reentry, u4_reentry, dt4_reentry),
+                            x4_after_reentryburn == return_step(x4_before_reentry, u4_reentry, dt4_reentry, 20),
                             self.rocket_return.scaleX, local_units, local_components)
             ### set the thrust constraints
             diagnostics.add(reentry, 'Thrust factor upper bound', u4_reentry[0] <= reentry_thrust_max)
@@ -723,35 +931,36 @@ class LV_Optimization(VLType):
 
             ### After Reentry, before landing burn (ballistic)
             diagnostics.add(coast, 'Dynamics',
-                            x4_before_landing == self.rocket_return.dynamics_kp1_M20(x4_after_reentryburn, 0, dt4_before_landing),
+                            x4_before_landing == return_step(x4_after_reentryburn, 0, dt4_before_landing, 20),
                             self.rocket_return.scaleX, local_units, local_components)
 
             N_before_landing_constraints = 20
             x4_before_landing_intren = x4_after_reentryburn
             for i in range(N_before_landing_constraints):
+                x4_before_landing_intren = return_step(x4_before_landing_intren, 0, dt4_before_landing/N_before_landing_constraints, 1)
                 diagnostics.add(coast, f'Dynamic pressure sample={i+1}/{N_before_landing_constraints}',
-                                self.rocket_return.dynamic_pressure_fun(x4_before_landing_intren)/self.rocket_return.Booster_MaxDynamicPressure <= 1.0,
+                                return_pressure(x4_before_landing_intren)/return_q_limit <= 1.0,
                                 self.rocket_return.Booster_MaxDynamicPressure / 1000., 'kPa')
                 diagnostics.add(coast, f'Heat flux sample={i+1}/{N_before_landing_constraints}',
-                                self.rocket_return.heat_flux_fun(x4_before_landing_intren)/self.rocket_return.Booster_MaxHeatFlux <= 1.0,
+                                return_heat(x4_before_landing_intren)/self.rocket_return.Booster_MaxHeatFlux <= 1.0,
                                 self.rocket_return.Booster_MaxHeatFlux / 1000., 'kW/m²')
-                x4_before_landing_intren = self.rocket_return.dynamics_kp1(x4_before_landing_intren, 0, dt4_before_landing/N_before_landing_constraints)
 
             ### Landing Burn:
             diagnostics.add(landing, 'Initial state', x4_landing[:,0] == x4_before_landing,
                             self.rocket_return.scaleX, local_units, local_components)
             for k in range(self.rocket_return.N):
                 diagnostics.add(landing, f'Dynamics k={k} → {k+1}',
-                                x4_landing[:,k+1] == self.rocket_return.dynamics_kp1(x4_landing[:,k], u4_landing[:,k], dt4_landing),
+                                x4_landing[:,k+1] == return_step(
+                                    x4_landing[:,k], u4_landing[:,k], dt4_landing, 1),
                                 self.rocket_return.scaleX, local_units, local_components)
                 diagnostics.add(landing, f'Thrust factor upper bound k={k}', u4_landing[0,k] <= landing_thrust_max)
                 diagnostics.add(landing, f'Thrust factor lower bound k={k}',
                                 u4_landing[0,k] >= landing_thrust_min)
                 diagnostics.add(landing, f'Dynamic pressure k={k+1}',
-                                self.rocket_return.dynamic_pressure_fun(x4_landing[:,k+1])/self.rocket_return.Booster_MaxDynamicPressure <= 1.0,
+                                return_pressure(x4_landing[:,k+1])/return_q_limit <= 1.0,
                                 self.rocket_return.Booster_MaxDynamicPressure / 1000., 'kPa')
                 diagnostics.add(landing, f'Heat flux k={k+1}',
-                                self.rocket_return.heat_flux_fun(x4_landing[:,k+1])/self.rocket_return.Booster_MaxHeatFlux <= 1.0,
+                                return_heat(x4_landing[:,k+1])/self.rocket_return.Booster_MaxHeatFlux <= 1.0,
                                 self.rocket_return.Booster_MaxHeatFlux / 1000., 'kW/m²')
 
             # final state constraints
@@ -760,7 +969,7 @@ class LV_Optimization(VLType):
                 diagnostics.add(landing, 'Final downrange target', x4_landing[0,self.rocket_return.N] == 0.0,
                                 self.rocket_return.scaleX[0], 'm')
                 diagnostics.add(landing, 'Final local height target',
-                                x4_landing[1,self.rocket_return.N] == self.rocket_return.LaunchAltitude/self.rocket_return.scaleX[1],
+                                x4_landing[1,self.rocket_return.N] == launch_altitude/self.rocket_return.scaleX[1],
                                 self.rocket_return.scaleX[1], 'm')
             else:
                 # zero altitude at the end of the flight
@@ -771,7 +980,7 @@ class LV_Optimization(VLType):
                             ca.sumsqr(x4_landing[2:4,self.rocket_return.N]) / (5.0/self.rocket_return.scaleX[2])**2 <= 1.,
                             5., 'm/s', squared=True)
             diagnostics.add(landing, 'Final mass lower bound',
-                            x4_landing[4,self.rocket_return.N] >= self.rocket_return.EmptyFirstStageMass/self.rocket_return.scaleX[4],
+                            x4_landing[4,self.rocket_return.N] >= first_empty/self.rocket_return.scaleX[4],
                             self.rocket_return.scaleX[4], 'kg')
 
         # set the cost function
@@ -808,7 +1017,7 @@ class LV_Optimization(VLType):
                 # "obj_scaling_factor": 1e-4, # Scaling factor for the objective function
                 # "mu_init": 1e-11,  # 1e-1 Initial value of the barrier parameter
                 # "mu_min": 1e-11,  # 1e-11 Smallest mu allowed — optimization stops when mu ≤ this
-                # "mu_target": 0.0,  # 0.0 IPOPT drives mu towards this target; if 0, tries to reach exact KKT solution
+                # "mu_target": 0.0,  # 0.0 makes IPOPT drive the barrier parameter toward zero
                 # "barrier_tol_factor": 5.0,  # Affects how mu and tolerances interact during convergence
                 # "expect_infeasible_problem": "yes",  # More tolerant to infeasibility
                 # "required_infeasibility_reduction": 1e-8,  # Less strict, delays restoration trigger
@@ -1166,7 +1375,7 @@ class LV_Optimization(VLType):
             best_landing = _BestInitialGuess()
             while iter < 20:
                 landing_control = _landing_guess_control(
-                    self.rocket_return, landing_thrust_min, landing_thrust_max, thrust_factor)
+                    self.rocket_return, numeric_landing_min, landing_thrust_max, thrust_factor)
 
                 try:
                     x4_landing_guess, u4_landing_guess = _rollout_initial_guess(
@@ -1226,7 +1435,8 @@ class LV_Optimization(VLType):
                 return {'m': 1000., 'm/s': 100., 'kg': 1000., 's': 10.}.get(unit, 1.)
 
             recovery_residual_function = diagnostics.residual_function(
-                recovery_phases, [opti.x], recovery_tolerance)
+                recovery_phases, [opti.x, opti.p] if opti.p.numel() else [opti.x],
+                recovery_tolerance)
             recovery_indices = ca.Function('recovery_guess_indices', [opti.x],
                                            [ca.vertcat(*[ca.vec(variable) for variable in recovery_inputs])])
             recovery_indices = np.asarray(recovery_indices(np.arange(opti.nx))).reshape(-1).astype(int)
@@ -1247,7 +1457,7 @@ class LV_Optimization(VLType):
                 packed = recovery_reference.copy()
                 packed[recovery_indices] = np.concatenate(
                     [np.asarray(value, dtype=float).reshape(-1, order='F') for value in values])
-                return recovery_residual_function(packed)
+                return recovery_residual_function(packed, opti.debug.value(opti.p)) if opti.p.numel() else recovery_residual_function(packed)
 
             recovery_seed = {
                 'ballistic_time': float(dt4_ballistic_guess) * self.rocket_return.scaleT,
@@ -1264,7 +1474,7 @@ class LV_Optimization(VLType):
                                      boostback_state=x4_boostback_guess, boostback_control=u4_boostback_guess)
             recovery_guess = _fit_recovery_guess(
                 self.rocket_return, self.boostback, x4_0_guess, recovery_seed, RecoveryStrategy,
-                (landing_thrust_min, landing_thrust_max, reentry_thrust_max), recovery_residuals,
+                (numeric_landing_min, landing_thrust_max, reentry_thrust_max), recovery_residuals,
                 reentry_altitude_min=reentry_altitude_min)
             opti.set_initial(dt4_ballistic, recovery_guess['ballistic_time'] / self.rocket_return.scaleT)
             opti.set_initial(dt4_reentry, recovery_guess['reentry_time'] / self.rocket_return.scaleT)
@@ -1338,8 +1548,11 @@ class LV_Optimization(VLType):
                     f"inc_{np.rad2deg(Target_Orbit['i']):.1f}deg_"
                     f"PL_{max(0,payload_mass_predefined):.0f}kg_Config{configuration_tag}_{case_id}")
         solve_error = None
+        objective_value = None
+        sensitivity_derivatives = None
         try:
             sol = opti.solve()
+            objective_value = float(sol.value(opti.f))
 
             u1_scaled_sol = np.array(sol.value(u1))
             x1_scaled_sol = np.array(sol.value(x1))
@@ -1370,7 +1583,15 @@ class LV_Optimization(VLType):
                     dt4_boostback_scaled_sol = np.array(sol.value(dt4_boostback))
                     x4_boostback_scaled_sol = np.array(sol.value(x4_boostback))
                     u4_boostback_scaled_sol = np.array(sol.value(u4_boostback))
-
+            if lifted.active:
+                outputs = {'performance_kg': x3f[6] - propellent_mass_for_final_dv}
+                if type(payload_mass_scaled) == ca.MX:
+                    outputs['payload_kg'] = payload_mass_scaled * self.booster.scaleX[4]
+                try:
+                    sensitivity_derivatives = active_set_sensitivity(
+                        opti, sol, lifted.theta, lifted.names, outputs)
+                except Exception as exc:
+                    sensitivity_derivatives = {'error': f'{type(exc).__name__}: {exc}'}
 
         except RuntimeError as exc:
             solve_error = str(exc)
@@ -1652,7 +1873,7 @@ class LV_Optimization(VLType):
                     alt4_boostback_sol[k] = ca.norm_2(ca.vertcat(x4_boostback_vec_sol[0,k], self.rocket_return.R0+x4_boostback_vec_sol[1,k])) - self.rocket_return.R0
                     vel4_boostback_sol[k] = ca.norm_2(ca.vertcat(x4_boostback_vec_sol[2,k], x4_boostback_vec_sol[3,k]))
                     Qdyn4_boostback_sol[k] = 0.5 * (self.atmosphere.rho_fun(alt4_boostback_sol[k]) * self.ScenarioDispersion.AtmosphereDensity) * vel4_boostback_sol[k]**2
-            
+
             N4_ballistic = 25
             x4_ballistic_sol = np.zeros((self.rocket_return.nx, N4_ballistic+1))
             alt4_ballistic_sol, vel4_ballistic_sol = np.zeros((N4_ballistic+1,1)), np.zeros((N4_ballistic+1,1))
@@ -1768,6 +1989,9 @@ class LV_Optimization(VLType):
             self.Solution['acc4_sol'] = acc4_sol
 
         self.Solution['v3_desired'] = v3_desired
+        self.Solution['objective'] = objective_value
+        if sensitivity_derivatives is not None:
+            self.Solution['sensitivity_derivatives'] = sensitivity_derivatives
         self.Solution['return_status'] = opti.return_status()
         self.Solution['success'] = opti.stats()['success']
         self.Solution['iter_count'] = opti.stats().get('iter_count')

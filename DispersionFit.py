@@ -148,7 +148,8 @@ def _solve_candidate(request, init_guess=None, ipopt_options=None):
     return model.SolveOptimiztion(
         RecoveryStrategy=request['recovery'], Target_Orbit=request['target_orbit'],
         payload_mass_predefined=request['payload_mass_predefined'], init_guess=init_guess,
-        Plot_interm=False, print_ipopt=False, output_dir=None, ipopt_options=ipopt_options)
+        Plot_interm=False, print_ipopt=False, output_dir=None, ipopt_options=ipopt_options,
+        compute_sensitivities=False)
 
 
 def simulation_channels(solution, phase):

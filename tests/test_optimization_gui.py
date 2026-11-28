@@ -659,7 +659,7 @@ class ResultRenderingTests(unittest.TestCase):
         return OptimizationApp(root, output_root=directory)
 
     def test_sensitivity_tab_restores_reports_steps_and_marks_changed_baselines(self):
-        from PayloadSensitivity import compute_sensitivities
+        from PayloadSensitivity import compute_sampled_sensitivities
         with tempfile.TemporaryDirectory() as directory:
             app = self.make_app(directory)
             app.payload_mass.set('1234')
@@ -670,7 +670,7 @@ class ResultRenderingTests(unittest.TestCase):
             solve = Mock(side_effect=[{'success': True, 'payload_mass': 10000},
                                       {'success': True, 'payload_mass': 9900},
                                       {'success': True, 'payload_mass': 10100}])
-            report = compute_sensitivities(request, app.cases[0].sensitivity_settings, solve=solve)
+            report = compute_sampled_sensitivities(request, app.cases[0].sensitivity_settings, solve=solve)
             app.cases[0].sensitivity_report = report
             app.render_sensitivity_report()
             app.notebook.select(app.tabs['Sensitivity'])
@@ -693,7 +693,7 @@ class ResultRenderingTests(unittest.TestCase):
             self.assertEqual(restored.sensitivity_table.get_children(), ())
 
     def test_sensitivity_gui_cancellation_retains_partial_report_and_original_case(self):
-        from PayloadSensitivity import compute_sensitivities
+        from PayloadSensitivity import compute_sampled_sensitivities
         with tempfile.TemporaryDirectory() as directory:
             app = self.make_app(directory)
             case = app.cases[0]
@@ -701,10 +701,11 @@ class ResultRenderingTests(unittest.TestCase):
             case.request = self.requests['EXP']
             original = case.result
             case.sensitivity_settings = {'SecondStageIsp': .01}
-            report = compute_sensitivities(app.sensitivity_form_request(), case.sensitivity_settings,
-                                           solve=Mock(side_effect=[{'success': True, 'payload_mass': 10000},
-                                                                   {'success': True, 'payload_mass': 9900},
-                                                                   {'success': True, 'payload_mass': 10100}]))
+            report = compute_sampled_sensitivities(
+                app.sensitivity_form_request(), case.sensitivity_settings,
+                solve=Mock(side_effect=[{'success': True, 'payload_mass': 10000},
+                                        {'success': True, 'payload_mass': 9900},
+                                        {'success': True, 'payload_mass': 10100}]))
             report['termination'] = 'Running'
             report['evaluations'] = 2
             report['rows'][0].update(plus_payload=None, derivative=None, delta_payload=None,
@@ -716,8 +717,8 @@ class ResultRenderingTests(unittest.TestCase):
                 return process
 
             with patch('OptimizationGUI.subprocess.Popen', side_effect=start):
-                app.sensitivity_button.invoke()
-            self.assertEqual(str(app.sensitivity_button['state']), 'disabled')
+                app.sample_sensitivity_button.invoke()
+            self.assertEqual(str(app.sample_sensitivity_button['state']), 'disabled')
             self.assertIn('2/3 solves', app.status.get())
             app.cancel()
             app.root.after_cancel(app.poll_id)
@@ -727,7 +728,7 @@ class ResultRenderingTests(unittest.TestCase):
             self.assertEqual(case.sensitivity_report['rows'][0]['status'], 'Cancelled')
             self.assertIsNone(case.sensitivity_report['rows'][0]['derivative'])
             self.assertIn('partial results', case.sensitivity_report['termination'])
-            self.assertEqual(str(app.sensitivity_button['state']), 'normal')
+            self.assertEqual(str(app.sample_sensitivity_button['state']), 'normal')
             restored = self.make_app(directory)
             self.assertEqual(restored.cases[0].sensitivity_report, case.sensitivity_report)
 
