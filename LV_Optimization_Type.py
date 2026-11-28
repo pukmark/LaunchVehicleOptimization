@@ -441,9 +441,9 @@ class _EqualityParameters:
     LAUNCH_LIMITS = ('FirstStage_MaxDynamicPressure', 'Booster_MaxDynamicPressure',
                      'FirstStage_StageSeparationMaxDynamicPressure',
                      'FairingSeparationAltitude', 'Payload_Max_acc')
-    SUPPORTED = {item.name for item in fields(LV_Type.DispesrionFactorsType)} | set(LAUNCH_LIMITS)
+    SUPPORTED = ({item.name for item in fields(LV_Type.DispesrionFactorsType)} - {'AtmosphereDensity'}) | set(LAUNCH_LIMITS)
     MULTIPLIERS = {'FirstStageIsp', 'SecondStageIsp', 'FirstStageThrust', 'SecondStageThrust',
-                   'FirstStageCx0', 'BoosterStageCx0', 'AtmosphereDensity'}
+                   'FirstStageCx0', 'BoosterStageCx0'}
 
     def __init__(self, opti, dispersion, names, launch_limits=None):
         self.opti = opti
@@ -513,12 +513,12 @@ class _EqualityParameters:
         return dispersed_altitude - float(dispersion.LaunchAltDelta) + self.rows['LaunchAltDelta']['variable']
 
     def booster_parameters(self):
-        return ca.vertcat(self.scale('AtmosphereDensity'), self.scale('FirstStageCx0'),
-                          self.scale('FirstStageThrust'), self.scale('FirstStageIsp'))
+        return ca.vertcat(self.scale('FirstStageCx0'), self.scale('FirstStageThrust'),
+                          self.scale('FirstStageIsp'))
 
     def return_parameters(self):
-        return ca.vertcat(self.scale('AtmosphereDensity'), self.scale('BoosterStageCx0'),
-                          self.scale('FirstStageThrust'), self.scale('FirstStageIsp'))
+        return ca.vertcat(self.scale('BoosterStageCx0'), self.scale('FirstStageThrust'),
+                          self.scale('FirstStageIsp'))
 
     def boostback_parameters(self):
         return ca.vertcat(self.scale('FirstStageThrust'), self.scale('FirstStageIsp'))

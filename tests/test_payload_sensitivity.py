@@ -59,7 +59,7 @@ class PayloadSensitivityTests(unittest.TestCase):
     def test_defaults_use_physical_masses_instead_of_zero_dispersion_values(self):
         request = self.request()
         steps = default_steps(request)
-        self.assertEqual(set(steps), set(asdict(DispesrionFactorsType())) | set(LAUNCH_PARAMETERS))
+        self.assertEqual(set(steps), (set(asdict(DispesrionFactorsType())) - {'AtmosphereDensity'}) | set(LAUNCH_PARAMETERS))
         self.assertAlmostEqual(steps['SecondStage_EmptyMass'], 40)
         self.assertAlmostEqual(steps['FirstStage_PropMass'], 3957)
         self.assertEqual(steps['LaunchAltDelta'], 100)

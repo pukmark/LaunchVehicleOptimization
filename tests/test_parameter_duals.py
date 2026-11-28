@@ -77,7 +77,7 @@ class ParameterDualTests(unittest.TestCase):
         state = np.array([0.1, 0.2, 0.3, 0.4, 2.0])
         control = np.array([0.8, 0.2])
         bound = np.array(booster.dynamics_kp1(state, control, 0.1)).reshape(-1)
-        free = np.array(booster.dynamics_kp1_p(state, control, 0.1, np.ones(4))).reshape(-1)
+        free = np.array(booster.dynamics_kp1_p(state, control, 0.1, np.ones(3))).reshape(-1)
         np.testing.assert_allclose(bound, free, rtol=1e-12, atol=1e-12)
 
 

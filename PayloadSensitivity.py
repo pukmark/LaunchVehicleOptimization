@@ -69,7 +69,7 @@ def default_steps(request):
     steps = {name: (.01 * request['dispersion'][name] if name in MULTIPLIERS else
                    .01 * masses[name] if name in masses else
                    100. if name == 'LaunchAltDelta' else .001)
-            for name in asdict(DispesrionFactorsType())}
+            for name in asdict(DispesrionFactorsType()) if name != 'AtmosphereDensity'}
     steps.update({name: .01 * value if value > 0 else 100.
                   for name, value in parameter_values(request).items() if name in LAUNCH_PARAMETERS})
     return steps
@@ -91,7 +91,7 @@ def validate_steps(request, steps):
     values = parameter_values(request)
     parameter_request = _parameter_request(request, steps)
     for name, value in steps.items():
-        if name not in values:
+        if name == 'AtmosphereDensity' or name not in values:
             raise ValueError(f'Unknown sensitivity parameter: {name}')
         try:
             step = float(value)

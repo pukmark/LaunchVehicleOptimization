@@ -37,12 +37,10 @@ class ActiveSetSensitivityTests(unittest.TestCase):
         state = np.array(model.scale_x([0, 10000, 200, 100, 400000])).reshape(-1)
         control = [0.8, 0.1]
         nominal = np.array(model.dynamics_kp1(state, control, 0.2)).reshape(-1)
-        parametric = np.array(model.dynamics_kp1_p(state, control, 0.2, [1, 1, 1, 1])).reshape(-1)
+        parametric = np.array(model.dynamics_kp1_p(state, control, 0.2, [1, 1, 1])).reshape(-1)
         np.testing.assert_allclose(parametric, nominal, rtol=1e-12, atol=1e-12)
-        thrust = np.array(model.dynamics_kp1_p(state, control, 0.2, [1, 1, 1.2, 1])).reshape(-1)
+        thrust = np.array(model.dynamics_kp1_p(state, control, 0.2, [1, 1.2, 1])).reshape(-1)
         self.assertLess(thrust[-1], nominal[-1])
-        pressure = float(model.dynamic_pressure_p(state, [2, 1, 1, 1]))
-        self.assertAlmostEqual(pressure, 2 * float(model.dynamic_pressure_fun(state)))
 
     def test_second_stage_parameter_scales_thrust_and_launch_altitude_changes_velocity(self):
         model = LaunchVehicle_ECI(DispesrionFactorsType(), 1, N=[2, 2])

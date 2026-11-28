@@ -455,21 +455,21 @@ class BoosterLaunchVehicle_2D(VLType):
         Tfac = sTfac * self.scaleU[0]
         alpha = salpha * self.scaleU[1]
 
-        # density, drag coefficient, thrust, and specific impulse, each 1 at the built vehicle.
-        booster_p = ca.MX.sym('booster_p', 4)
+        # drag coefficient, thrust, and specific impulse, each 1 at the built vehicle.
+        booster_p = ca.MX.sym('booster_p', 3)
         Alt = self.local_to_alt(ca.vertcat(x, z, vx, vz, m))
-        rho = atmosphere.rho_fun(Alt) * ScenarioDispersion.AtmosphereDensity * booster_p[0]
+        rho = atmosphere.rho_fun(Alt) * ScenarioDispersion.AtmosphereDensity
         pres = atmosphere.p_fun(Alt)
         g = self.g0 * self.R0 ** 2 / (x**2 + (self.R0 + z) ** 2)
         g_angle = ca.asin(x / (self.R0 + z))
         v2 = vx**2 + vz**2
 
-        Drag = 0.5 * rho * v2 * self.Sref * (self.FirstStage_Cd0 * booster_p[1] + self.FirstStage_Cda2 * alpha ** 2)
+        Drag = 0.5 * rho * v2 * self.Sref * (self.FirstStage_Cd0 * booster_p[0] + self.FirstStage_Cda2 * alpha ** 2)
         Lift = 0.5 * rho * v2 * self.Sref * (self.FirstStage_CLa * alpha)
         gama_v = ca.atan2(vz, vx)
 
-        vac_thrust = self.FirstStage_Vac_Thrust * booster_p[2]
-        sl_thrust = self.FirstStage_SL_Thrust * booster_p[2]
+        vac_thrust = self.FirstStage_Vac_Thrust * booster_p[1]
+        sl_thrust = self.FirstStage_SL_Thrust * booster_p[1]
         Thrust = Tfac * (vac_thrust - (vac_thrust - sl_thrust) * pres / atmosphere.p_fun(0))
         Isp = (self.FirstStage_Vac_Isp - (self.FirstStage_Vac_Isp - self.FirstStage_SL_Isp) * pres / atmosphere.p_fun(0)) * (1.0 - (1.0 - self.FirstStage_MinThrust_IspFactor) * (1.0 - Tfac) / (1.0 - self.FirstStage_MinThrust_Factor))
 
@@ -482,7 +482,7 @@ class BoosterLaunchVehicle_2D(VLType):
         dvz = Fz / m - g * ca.cos(g_angle)
         # dm = -Thrust / (Isp * self.g0)
         # dm = -self.FirstStage_Vac_Thrust / (self.FirstStage_Vac_Isp * self.g0) * Tfac / (1.0 - (1.0 - self.FirstStage_MinThrust_IspFactor) * (1.0 - Tfac) / (1.0 - self.FirstStage_MinThrust_Factor))
-        dm = -vac_thrust / (self.FirstStage_Vac_Isp * booster_p[3] * self.g0) * Tfac
+        dm = -vac_thrust / (self.FirstStage_Vac_Isp * booster_p[2] * self.g0) * Tfac
 
         dqdt_scaled = ca.vertcat(dx / self.scaleX[0], dz / self.scaleX[1],
             dvx / self.scaleX[2], dvz / self.scaleX[3],
@@ -490,7 +490,7 @@ class BoosterLaunchVehicle_2D(VLType):
 
         sym_sx = ca.vertcat(sx, sz, svx, svz, sm)
         sym_su = ca.vertcat(sTfac, salpha)
-        nominal_p = ca.DM.ones(4)
+        nominal_p = ca.DM.ones(3)
         self.dynamics_p = ca.Function('dynamics_scaled_p', [sym_sx, sym_su, booster_p], [dqdt_scaled])
         booster_step = self.RK4(lambda state, control: self.dynamics_p(state, control, booster_p), sym_sx, sym_su, sdt)
         self.dynamics_kp1_p = ca.Function('dynamics_kp1_scaled_p', [sym_sx, sym_su, sdt, booster_p], [booster_step])
@@ -697,12 +697,12 @@ class BoosterReturn_2D(VLType):
         vx = svx * self.scaleX[2]
         vz = svz * self.scaleX[3]
         m = sm * self.scaleX[4]
-        # density, booster drag, thrust, and specific impulse, each 1 at the built vehicle.
-        return_p = ca.MX.sym('return_p', 4)
-        Thrust = sTfac * self.scaleU[0] * return_p[2]
+        # booster drag, thrust, and specific impulse, each 1 at the built vehicle.
+        return_p = ca.MX.sym('return_p', 3)
+        Thrust = sTfac * self.scaleU[0] * return_p[1]
 
         Alt = ca.norm_2(ca.vertcat(x, self.R0 + z)) - self.R0
-        rho = atmosphere.rho_fun(Alt) * ScenarioDispersion.AtmosphereDensity * return_p[0]
+        rho = atmosphere.rho_fun(Alt) * ScenarioDispersion.AtmosphereDensity
         g = self.g0 * self.R0**2 / (x**2 + (self.R0 + z)**2)
         g_angle = ca.asin(x / (self.R0 + z))
         # Smooth the speed norm and add epsilon to keep retrograde thrust
@@ -710,10 +710,10 @@ class BoosterReturn_2D(VLType):
         velocity_epsilon = 1e-1  # m/s
         speed = ca.sqrt(vx**2 + vz**2 + velocity_epsilon**2)
         thrust_speed = speed + velocity_epsilon
-        drag_coefficient = 0.5 * rho * self.Sref * self.Booster_Cd0 * return_p[1]
+        drag_coefficient = 0.5 * rho * self.Sref * self.Booster_Cd0 * return_p[0]
         Fx = -drag_coefficient * speed * vx - Thrust * vx / thrust_speed
         Fz = -drag_coefficient * speed * vz - Thrust * vz / thrust_speed
-        Isp = self.FirstStage_SL_Isp * return_p[3]
+        Isp = self.FirstStage_SL_Isp * return_p[2]
 
         dx = vx
         dz = vz
@@ -730,7 +730,7 @@ class BoosterReturn_2D(VLType):
 
         sym_sx = ca.vertcat(sx, sz, svx, svz, sm)
         sym_su = ca.vertcat(sTfac)
-        nominal_p = ca.DM.ones(4)
+        nominal_p = ca.DM.ones(3)
         self.dynamics_p = ca.Function('dynamics_return_p', [sym_sx, sym_su, return_p], [dqdt_scaled])
 
         def return_step(substeps):

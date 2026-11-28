@@ -1924,7 +1924,7 @@ class OptimizationApp:
         report = report if report is not None else case.sensitivity_report
         self.sensitivity_table.delete(*self.sensitivity_table.get_children())
         if report is None:
-            count = len(case.sensitivity_settings) if case.sensitivity_settings else len(asdict(DispesrionFactorsType())) + len(LAUNCH_PARAMETERS)
+            count = len(case.sensitivity_settings) if case.sensitivity_settings else len(asdict(DispesrionFactorsType())) + len(LAUNCH_PARAMETERS) - 1
             text = (f'{case.name}: choose vehicle, recovery, orbit and launch site in the right panel, then run. '
                     f"Recovery strategies: {', '.join(case.sensitivity_recoveries) if case.sensitivity_recoveries else 'current selection'}. "
                     f'{count} parameters selected. Equality reads multipliers from exact parameter constraints in one solve. '
