@@ -296,18 +296,17 @@ omitting it selects all fields. API bounds use SI units, and
 promoted from the GUI's custom library. Older sessions with identical definitions
 use the built-in option; differing historical definitions remain custom variants.
 
-**Electron** is configuration `6` and is expendable-only. It models an optional,
-generic third stage with a propagated finite-duration Curie burn after stage-two
-separation and a configured coast. Stage masses, effective
-Rutherford thrust, and ascent drag were promoted from the Flight 40 “We Love the
-Nightlife” telemetry fit. The provenance and residual report remain in the sibling
-`LaunchVehicleOptimization_training` workspace, which is never imported at runtime.
-Published values, promoted quantities, and remaining Curie assumptions are identified
-in `VLType.ElectronDatabase()`. Rocket Lab LC-1 (Māhia), LC-2 (Wallops), and Pacific
+**Electron** is configuration `6` and is expendable-only. Its stage-two ascent is
+followed by an optional impulsive kick maneuver; no third propulsion phase is
+propagated. Stage masses, thrust, Isp, and ascent drag are promoted from the latest
+Flight 40 “We Love the Nightlife” telemetry fit. The provenance and residual report
+remain in the sibling `LaunchVehicleOptimization_training` workspace, which is never
+imported at runtime. Kick mass and Isp assumptions are identified in
+`VLType.ElectronDatabase()`. Rocket Lab LC-1 (Māhia), LC-2 (Wallops), and Pacific
 Spaceport Complex–Alaska (Kodiak) are available as launch-site presets; selecting
 Electron does not change the selected site.
 
-The active finite-duration Curie transcription is implemented directly in
+The kick is represented by the final impulsive-maneuver constraint in
 `LV_Optimization_Type.py`.
 
 `Main.py` prints the vehicle actually selected by each sweep and uses deterministic

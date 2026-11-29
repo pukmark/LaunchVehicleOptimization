@@ -395,6 +395,16 @@ class RemainingPropellantTests(unittest.TestCase):
     def test_missing_final_burn_is_not_reported_as_zero(self):
         self.assertIsNone(second_stage_propellant_remaining({}))
 
+    def test_electron_kick_reserve_is_not_subtracted_from_second_stage(self):
+        model = VLType()
+        model.ApplyVehicleConfiguration(6)
+        state = np.zeros((7, 2))
+        state[6, -1] = model.SecondStage_EmptyMass + model.KickFullMass + 100. + 25.
+        result = {'configuration': 6, 'dispersion': asdict(DispesrionFactorsType()),
+                  'x3': state, 'payload_mass': 100.,
+                  'propellant_mass_for_final_dv': 30.}
+        self.assertAlmostEqual(second_stage_propellant_remaining(result), 25.)
+
 
 class DiagnosticTests(unittest.TestCase):
     def test_circular_orbit_and_outbound_radial_motion(self):

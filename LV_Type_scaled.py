@@ -56,7 +56,6 @@ class VLType(PythonMsg):
     '''
     # Falcon 9 Database
     N: int = field(default = 60)
-    stage: int = field(default = 2)
     Diameter: float = field(default = 3.66)
 
     #Mass Properties
@@ -109,15 +108,11 @@ class VLType(PythonMsg):
     SecondStage_MinThrust_Factor: float = field(default = 0.638) # [-]
     SecondStage_MinThrust_IspFactor: float = field(default = 0.975) # [-]
 
-    # Optional generic third stage. A zero propellant mass disables it.
-    ThirdStage_EmptyMass: float = field(default = 0.0)
-    ThirdStage_PropellentMass: float = field(default = 0.0)
-    ThirdStage_Thrust: float = field(default = 0.0)
-    ThirdStage_Vac_Isp: float = field(default = 0.0)
-    ThirdStage_MinThrust_Factor: float = field(default = 0.0)
-    ThirdStage_MinThrust_IspFactor: float = field(default = 0.0)
-    ThirdStage_CoastTimeAfterSep: float = field(default = 0.0)
-    ThirdStage_FullMass: float = field(default = 0.0)
+    # Optional impulsive kick maneuver. A zero propellant mass disables it.
+    KickDryMass: float = field(default = 0.0)
+    KickPropellantMass: float = field(default = 0.0)
+    KickVacIsp: float = field(default = 0.0)
+    KickFullMass: float = field(default = 0.0)
 
     Payload_Max_acc: float = field(default = 3.75*9.81) # [m/s^2]
     # Scale used only for the payload optimization variable.  Keep this
@@ -164,10 +159,10 @@ class VLType(PythonMsg):
 
     def __post_init__(self):
         # Mass Properties - without payload
-        self.ThirdStage_FullMass = self.ThirdStage_EmptyMass + self.ThirdStage_PropellentMass
+        self.KickFullMass = self.KickDryMass + self.KickPropellantMass
         self.LV_total_mass = (self.EmptyFirstStageMass + self.EmptySecondStageMass
                               + self.FirstStagePropellentMass + self.SecondStagePropellentMass
-                              + self.ThirdStage_FullMass + self.FairingMass)
+                              + self.KickFullMass + self.FairingMass)
         self.FirstStage_EmptyMass = self.LV_total_mass - self.FirstStagePropellentMass
         self.SecondStage_FullMass = self.EmptySecondStageMass + self.SecondStagePropellentMass + self.FairingMass
         self.SecondStage_EmptyMass = self.EmptySecondStageMass
@@ -381,48 +376,37 @@ class VLType(PythonMsg):
         self.__post_init__()
 
     def ElectronDatabase(self):
-        """Apply the fixed Electron + Curie engineering model in SI units.
+        """Apply the fixed Electron ascent and impulsive-kick model in SI units.
 
-        The stage masses, effective thrust factors and ascent drag area were
-        promoted from the reviewed Flight 40 ``We Love the Nightlife`` fit in
-        ``LaunchVehicleOptimization_training/experiments/electron_flight40_fit.json``.
-        Published Rutherford thrust and Isp remain visible as the base values;
-        the fitted thrust factors convert them to the effective constant thrust
-        used by this simplified optimizer. Curie parameters remain engineering
+        The stage masses, thrust, Isp, and ascent drag area come from the latest
+        Flight 40 fit in ``LaunchVehicleOptimization_training/electron/experiments/
+        electron_flight40_fit.json``. Kick parameters remain engineering
         assumptions and are not part of that ascent calibration.
         """
         self.Diameter = 1.2
-        # The first-stage dry mass absorbs the 1 g rounding residual so the
-        # complete vehicle still closes at exactly 13,000 kg.
-        self.EmptyFirstStageMass = 1020.873
-        self.EmptySecondStageMass = 225.617
-        self.FirstStagePropellentMass = 9199.723
-        self.SecondStagePropellentMass = 2419.787
+        self.EmptyFirstStageMass = 1713.4707590979524
+        self.EmptySecondStageMass = 240.0
+        self.FirstStagePropellentMass = 8677.249213356095
+        self.SecondStagePropellentMass = 2235.280027545952
         self.FairingMass = 44.0
-        self.FirstStage_SL_Isp = 303.0
-        self.FirstStage_Vac_Isp = 311.0
-        # Effective thrusts: published Rutherford values multiplied by the
-        # fitted Flight-40 thrust factors, then rounded to 1e-3 N.
-        self.FirstStage_SL_Thrust = 191521.783
-        self.FirstStage_Vac_Thrust = 196578.464
+        self.FirstStage_SL_Isp = 325.70656095647684
+        self.FirstStage_Vac_Isp = 334.3060741170439
+        self.FirstStage_SL_Thrust = 189187.14701546042
+        self.FirstStage_Vac_Thrust = 194182.18745823493
         self.FirstStage_MinThrust_Factor = 1.0
         self.FirstStage_MinThrust_IspFactor = 1.0
-        self.FirstStage_Ae = round(
-            (self.FirstStage_Vac_Thrust - self.FirstStage_SL_Thrust) / 101325.0, 3)
-        self.SecondStage_Thrust = 20606.053
-        self.SecondStage_Vac_Isp = 343.0
+        self.FirstStage_Ae = (
+            self.FirstStage_Vac_Thrust - self.FirstStage_SL_Thrust) / 101325.0
+        self.SecondStage_Thrust = 20157.46294323185
+        self.SecondStage_Vac_Isp = 363.22886400597224
         self.SecondStage_MinThrust_Factor = 1.0
         self.SecondStage_MinThrust_IspFactor = 1.0
-        self.ThirdStage_EmptyMass = 40.0
-        self.ThirdStage_PropellentMass = 50.0
-        self.ThirdStage_Thrust = 120.0
-        self.ThirdStage_Vac_Isp = 290.0
-        self.ThirdStage_MinThrust_Factor = 1.0
-        self.ThirdStage_MinThrust_IspFactor = 1.0
-        self.ThirdStage_CoastTimeAfterSep = 4.0
+        self.KickDryMass = 40.0
+        self.KickPropellantMass = 50.0
+        self.KickVacIsp = 290.0
         self.FirstStage_CLa = 0.5
-        # Flight-40 effective CdA=0.917 m^2 divided by Sref.
-        self.FirstStage_Cd0 = 0.811
+        # Flight-40 effective CdA=0.58 m² divided by Sref.
+        self.FirstStage_Cd0 = 0.58 / (np.pi * (self.Diameter / 2.)**2)
         self.FirstStage_Cda2 = 3.0
         self.FirstStage_MaxAlpha = np.deg2rad(10.0)
         self.FairingSeparationAltitude = 107770.0
@@ -450,13 +434,9 @@ class VLType(PythonMsg):
             self.__post_init__()
             return
         if LV_Configuration != 6:
-            self.ThirdStage_EmptyMass = 0.0
-            self.ThirdStage_PropellentMass = 0.0
-            self.ThirdStage_Thrust = 0.0
-            self.ThirdStage_Vac_Isp = 0.0
-            self.ThirdStage_MinThrust_Factor = 0.0
-            self.ThirdStage_MinThrust_IspFactor = 0.0
-            self.ThirdStage_CoastTimeAfterSep = 0.0
+            self.KickDryMass = 0.0
+            self.KickPropellantMass = 0.0
+            self.KickVacIsp = 0.0
         if LV_Configuration == 1:
             # Configuration 1 is represented by the dataclass defaults rather
             # than a database method. Restore those defaults when this model
@@ -511,10 +491,6 @@ class VLType(PythonMsg):
 
         self.__post_init__()
 
-    @property
-    def has_third_stage(self):
-        return self.ThirdStage_PropellentMass > 0.0
-        
 @dataclass
 class BoosterLaunchVehicle_2D(VLType):
     def __init__(self, atmosphere: Atm_Type.AtmosphereType,
@@ -611,26 +587,17 @@ class BoosterLaunchVehicle_2D(VLType):
 @dataclass
 class LaunchVehicle_ECI(VLType):
     def __init__(self, ScenarioDispersion: DispesrionFactorsType, LV_Configuration: int,
-                 N = [10, 60], launch_site=None, stage=2):
+                 N = [10, 60], launch_site=None):
         super().__init__()
 
         self.ApplyVehicleConfiguration(LV_Configuration)
         self.ApplyLaunchSite(launch_site)
         self.ApplyScenarioDispersionToLV(ScenarioDispersion)
 
-        if stage not in (2, 3) or stage == 3 and not self.has_third_stage:
-            raise ValueError('ECI propulsion stage must be an enabled stage 2 or 3.')
-        self.stage = stage
         self.N = N
-        thrust = self.SecondStage_Thrust if stage == 2 else self.ThirdStage_Thrust
-        vacuum_isp = self.SecondStage_Vac_Isp if stage == 2 else self.ThirdStage_Vac_Isp
-        minimum_thrust = (self.SecondStage_MinThrust_Factor if stage == 2
-                          else self.ThirdStage_MinThrust_Factor)
-        minimum_isp = (self.SecondStage_MinThrust_IspFactor if stage == 2
-                       else self.ThirdStage_MinThrust_IspFactor)
-        self.scaleX = [1e7, 1e7, 1e7, 1e4, 1e4, 1e4,
-                       1e5 if stage == 2 else 1e3]
-        self.scaleU = [thrust, thrust, thrust]
+        minimum_thrust = self.SecondStage_MinThrust_Factor
+        self.scaleX = [1e7, 1e7, 1e7, 1e4, 1e4, 1e4, 1e5]
+        self.scaleU = [self.SecondStage_Thrust] * 3
         self.scaleT = 100.0
 
         sx = ca.MX.sym('sx')

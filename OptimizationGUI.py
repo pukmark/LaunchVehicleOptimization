@@ -36,7 +36,7 @@ from VehicleDefinitions import (VEHICLE_PARAMETERS, BUILTIN_VEHICLES, VEHICLE_PA
 from LV_Type_scaled import DispesrionFactorsType, VLType
 from TelemetryFrames import local_to_ecef_velocity, eci_to_ecef_velocity
 from Trajectory3D import (draw_trajectory_3d, maneuver_summary_text, second_burn_history,
-                          annotate_second_burn, kick_is_impulsive)
+                          annotate_second_burn)
 from IntegratedResults import draw_integrated_results
 from PaperResults import draw_paper_results, paper_comparison_costs
 from BoosterResults import draw_booster_altitude_results
@@ -51,7 +51,7 @@ RECOVERY = {"EXP — Expendable": "EXP", "ASDS — Drone ship": "ASDS",
             "RTLS — Return to launch site": "RTLS"}
 VEHICLES = BUILTIN_VEHICLES
 RESULT_TABS = ("Summery", "First stage", "S1 details", "Second stage", "S2 propulsion", "S2 orbit",
-               "Third stage", "3D trajectory", "Booster", "Booster 2", "Paper figures")
+               "3D trajectory", "Booster", "Booster 2", "Paper figures")
 MULTIPLIERS = {"FirstStageIsp", "SecondStageIsp", "FirstStageThrust",
                "SecondStageThrust", "FirstStageCx0", "BoosterStageCx0", "AtmosphereDensity"}
 
@@ -279,10 +279,11 @@ def second_stage_propellant_remaining(solution, request=None):
     model.ApplyVehicleConfiguration(configuration)
     dispersion = solution.get("dispersion", request.get("dispersion", {}))
     model.ApplyScenarioDispersionToLV(DispesrionFactorsType(**dispersion))
+    final_burn_reserve = (0. if model.KickPropellantMass > 0.
+                          else float(solution["propellant_mass_for_final_dv"]))
     remaining = (float(np.asarray(solution["x3"])[6, -1])
                  - float(solution["payload_mass"]) - model.SecondStage_EmptyMass
-                 - model.ThirdStage_FullMass
-                 - float(solution["propellant_mass_for_final_dv"]))
+                 - model.KickFullMass - final_burn_reserve)
     if not np.isfinite(remaining):
         return None
     # Avoid displaying negative zero from solver tolerances at 0.1 kg precision.
@@ -432,21 +433,6 @@ def draw_phase(figure, phase, solution, target, *, color="tab:blue", case_label=
             axes[5].axhline((target[key] - 6378137.0) / 1000, color=color,
                            linestyle=style, alpha=0.65)
         axes[5].set_yscale("symlog", linthresh=100)
-    elif phase == "Third stage":
-        if 'x_kick' not in s:
-            figure.text(.5, .5, 'This vehicle has no third stage.', ha='center', va='center')
-            return False
-        t, x, u = np.asarray(s['t_kick_vec']).ravel(), np.asarray(s['x_kick']), np.asarray(s['u_kick'])
-        orbit = orbital_diagnostics(x)
-        line(0, t, s['alt_kick_sol'] / 1000., 'Third-stage altitude', 'Altitude [km]')
-        line(1, t, np.linalg.norm(x[3:6], axis=0), 'Third-stage inertial speed', 'Speed [m/s]')
-        line(2, t, x[6], 'Third-stage mass', 'Mass [kg]')
-        if kick_is_impulsive(s):
-            line(3, t[:-1], np.linalg.norm(u, axis=0), 'Momentary third-stage impulse', 'Δv [m/s]')
-        else:
-            line(3, t[:-1], np.linalg.norm(u, axis=0) / 1000., 'Curie thrust', 'Thrust [kN]')
-        line(4, t, np.rad2deg(s['i_kick_sol']), 'Orbital inclination', 'Inclination [deg]')
-        line(5, t, (s['apogee_kick_sol'] - VLType.R0) / 1000., 'Osculating apogee', 'Altitude [km]')
     elif phase == "Booster":
         t, x = np.asarray(s["t4_vec"]).ravel(), np.asarray(s["x4"])
         line(0, x[:, 0] / 1000, x[:, 1] / 1000, "Return trajectory", "Local Z [km]", xlabel="Downrange [km]")
@@ -1448,7 +1434,7 @@ class OptimizationApp:
                 self.canvases[phase].draw_idle()
                 continue
             group = phase_group(phase)
-            channels = telemetry.channels(group, primary) if telemetry and group != 'stage3' else {}
+            channels = telemetry.channels(group, primary) if telemetry else {}
             speed_frame = "ECEF" if any(key in channels for key in ("speed", "vx", "vy", "vz")) else "Inertial"
             phase_cases = [case for case in displayed if phase != "Booster" or "x4" in case.result]
             if not phase_cases:
@@ -1468,7 +1454,7 @@ class OptimizationApp:
                         windows.append((min(0, float(np.min(case.result["t1_vec"]))), float(np.max(case.result["t1_vec"]))))
                     elif phase == "Booster":
                         windows.append((float(np.min(case.result["t4_vec"])), float(np.max(case.result["t4_vec"]))))
-            show_telemetry = telemetry is not None and group != 'stage3' and (phase != "Booster" or has_booster)
+            show_telemetry = telemetry is not None and (phase != "Booster" or has_booster)
             overlaid = show_telemetry and overlay_telemetry(figure, phase, telemetry, primary,
                                                           self.telemetry_color, self.telemetry_shift, windows)
             if overlaid:

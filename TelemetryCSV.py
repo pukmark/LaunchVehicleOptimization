@@ -260,8 +260,6 @@ def interpolate_speed_time(time, speed, target_speed):
 def phase_group(phase):
     if phase == 'Booster':
         return 'booster'
-    if phase == 'Third stage':
-        return 'stage3'
     return "stage2" if phase.startswith("S2") or phase == "Second stage" else "stage1"
 
 
