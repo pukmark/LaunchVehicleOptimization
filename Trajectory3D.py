@@ -132,7 +132,8 @@ def second_burn_history(solution, target=None, samples=51):
     Duration is vector delta-v divided by the case's payload acceleration limit.
     Position stays fixed: these samples illustrate a burn, not propagated dynamics.
     """
-    if solution.get('direct_injection') or (target or {}).get('direct_injection'):
+    if ('kick_propellant_remaining' in solution or solution.get('direct_injection')
+            or (target or {}).get('direct_injection')):
         return None
     try:
         _, final = solution_orbits(solution, target or {})
@@ -210,6 +211,9 @@ def maneuver_summary_text(solution, target):
         _, final = solution_orbits(solution, target)
     except (KeyError, ValueError):
         return 'Final maneuver: unavailable (see 3D trajectory)'
+    if 'kick_propellant_remaining' in solution:
+        return (f"Final maneuver: momentary kick impulse · "
+                f"Δv {final['delta_v']:,.2f} m/s")
     burn = second_burn_history(solution, target)
     detail = ''
     if burn is not None:
@@ -276,6 +280,8 @@ def case_results_text(solution, label, parking=None, final=None):
         lines.append(f"Max-Q (S1): {formatted(pressure.max() if pressure.size else None, 'kPa', .001)}")
     if 'propellant_mass_for_final_dv' in solution:
         lines.append(f"Orbit-burn propellant: {formatted(solution['propellant_mass_for_final_dv'], 't', .001, 3)}")
+    if 'kick_propellant_remaining' in solution:
+        lines.append(f"Kick propellant remaining: {formatted(solution['kick_propellant_remaining'], 'kg', 1., 2)}")
     return '\n'.join(lines)
 
 

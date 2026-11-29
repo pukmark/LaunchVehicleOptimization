@@ -6,7 +6,7 @@ import numpy as np
 import scipy as sp
 import casadi as ca
 import Atmosphere_Type as Atm_Type
-from VehicleDefinitions import validate_vehicle_definition
+from VehicleDefinitions import VEHICLE_PARAMETERS, validate_vehicle_definition
 
 @dataclass
 class PythonMsg:
@@ -108,7 +108,16 @@ class VLType(PythonMsg):
     SecondStage_MinThrust_Factor: float = field(default = 0.638) # [-]
     SecondStage_MinThrust_IspFactor: float = field(default = 0.975) # [-]
 
+    # Optional impulsive kick maneuver. A zero propellant mass disables it.
+    KickDryMass: float = field(default = 0.0)
+    KickPropellantMass: float = field(default = 0.0)
+    KickVacIsp: float = field(default = 0.0)
+    KickFullMass: float = field(default = 0.0)
+
     Payload_Max_acc: float = field(default = 3.75*9.81) # [m/s^2]
+    # Scale used only for the payload optimization variable.  Keep this
+    # separate from scaleX[4], which scales the propagated vehicle mass state.
+    PayloadMassScale: float = field(default = 100000.0) # [kg]
 
     #Gravity and earth properties
     g0: float = field(default = None)
@@ -150,10 +159,14 @@ class VLType(PythonMsg):
 
     def __post_init__(self):
         # Mass Properties - without payload
-        self.LV_total_mass = self.EmptyFirstStageMass + self.EmptySecondStageMass + self.FirstStagePropellentMass + self.SecondStagePropellentMass + self.FairingMass
+        self.KickFullMass = self.KickDryMass + self.KickPropellantMass
+        self.LV_total_mass = (self.EmptyFirstStageMass + self.EmptySecondStageMass
+                              + self.FirstStagePropellentMass + self.SecondStagePropellentMass
+                              + self.KickFullMass + self.FairingMass)
         self.FirstStage_EmptyMass = self.LV_total_mass - self.FirstStagePropellentMass
         self.SecondStage_FullMass = self.EmptySecondStageMass + self.SecondStagePropellentMass + self.FairingMass
         self.SecondStage_EmptyMass = self.EmptySecondStageMass
+        # Retain the historical meaning used by StagePartitionDelta: stages 1+2.
         self.TotalPropellentMass = self.FirstStagePropellentMass + self.SecondStagePropellentMass
         self.Sref = np.pi * (self.Diameter/2)**2
         self.g0 = self.mu / self.R0**2
@@ -362,14 +375,75 @@ class VLType(PythonMsg):
         self.ParkingOrbit_PerigeeAlt = 150000.0
         self.__post_init__()
 
+    def ElectronDatabase(self):
+        """Apply the fixed Electron ascent and impulsive-kick model in SI units.
+
+        The stage masses, thrust, Isp, and ascent drag area come from the latest
+        Flight 40 fit in ``LaunchVehicleOptimization_training/electron/experiments/
+        electron_flight40_fit.json``. Kick parameters remain engineering
+        assumptions and are not part of that ascent calibration.
+        """
+        self.Diameter = 1.2
+        self.EmptyFirstStageMass = 1713.4707590979524
+        self.EmptySecondStageMass = 240.0
+        self.FirstStagePropellentMass = 8677.249213356095
+        self.SecondStagePropellentMass = 2235.280027545952
+        self.FairingMass = 44.0
+        self.FirstStage_SL_Isp = 325.70656095647684
+        self.FirstStage_Vac_Isp = 334.3060741170439
+        self.FirstStage_SL_Thrust = 189187.14701546042
+        self.FirstStage_Vac_Thrust = 194182.18745823493
+        self.FirstStage_MinThrust_Factor = 1.0
+        self.FirstStage_MinThrust_IspFactor = 1.0
+        self.FirstStage_Ae = (
+            self.FirstStage_Vac_Thrust - self.FirstStage_SL_Thrust) / 101325.0
+        self.SecondStage_Thrust = 20157.46294323185
+        self.SecondStage_Vac_Isp = 363.22886400597224
+        self.SecondStage_MinThrust_Factor = 1.0
+        self.SecondStage_MinThrust_IspFactor = 1.0
+        self.KickDryMass = 40.0
+        self.KickPropellantMass = 50.0
+        self.KickVacIsp = 290.0
+        self.FirstStage_CLa = 0.5
+        # Flight-40 effective CdA=0.58 m² divided by Sref.
+        self.FirstStage_Cd0 = 0.58 / (np.pi * (self.Diameter / 2.)**2)
+        self.FirstStage_Cda2 = 3.0
+        self.FirstStage_MaxAlpha = np.deg2rad(10.0)
+        self.FairingSeparationAltitude = 107770.0
+        self.FirstStage_MaxDynamicPressure = 30000.0
+        self.FirstStage_StageSeparationMaxDynamicPressure = 1000.0
+        self.FirstStage_MaxQdynAlpha = 5000.0
+        self.Booster_Cd0 = 1.6
+        self.Booster_MaxDynamicPressure = 70000.0
+        self.Booster_MaxHeatFlux = 110000.0
+        self.Booster_k_empirical = 0.0002
+        self.SecondStage_CoastTimeAfterSep = 0.5
+        self.Payload_Max_acc = 8.0 * 9.80665
+        self.PayloadMassScale = 2000.0
+        self.ParkingOrbit_PerigeeAlt = 180000.0
+        self.__post_init__()
+
     def ApplyVehicleConfiguration(self, LV_Configuration: int):
+        # All vehicles use the common payload scale unless their database
+        # explicitly overrides it (Electron does so for its smaller payloads).
+        self.PayloadMassScale = 100000.0
         if isinstance(LV_Configuration, dict):
             definition = validate_vehicle_definition(LV_Configuration)
             for name, value in definition['parameters'].items():
                 setattr(self, name, value)
             self.__post_init__()
             return
+        if LV_Configuration != 6:
+            self.KickDryMass = 0.0
+            self.KickPropellantMass = 0.0
+            self.KickVacIsp = 0.0
         if LV_Configuration == 1:
+            # Configuration 1 is represented by the dataclass defaults rather
+            # than a database method. Restore those defaults when this model
+            # instance was previously configured as another vehicle.
+            for name in VEHICLE_PARAMETERS:
+                setattr(self, name, VLType.__dataclass_fields__[name].default)
+            self.__post_init__()
             return
         if LV_Configuration == 2:
             self.StarShipDatabase()
@@ -382,6 +456,9 @@ class VLType(PythonMsg):
             return
         if LV_Configuration == 5:
             self.Falcon9TrueDatabase()
+            return
+        if LV_Configuration == 6:
+            self.ElectronDatabase()
             return
         raise ValueError(f"Unknown launch vehicle configuration: {LV_Configuration}")
 
@@ -413,7 +490,7 @@ class VLType(PythonMsg):
         self.LaunchAltitude += DispesrionFactors.LaunchAltDelta
 
         self.__post_init__()
-        
+
 @dataclass
 class BoosterLaunchVehicle_2D(VLType):
     def __init__(self, atmosphere: Atm_Type.AtmosphereType,
@@ -509,7 +586,8 @@ class BoosterLaunchVehicle_2D(VLType):
 
 @dataclass
 class LaunchVehicle_ECI(VLType):
-    def __init__(self, ScenarioDispersion: DispesrionFactorsType, LV_Configuration: int, N = [10, 60], launch_site=None):
+    def __init__(self, ScenarioDispersion: DispesrionFactorsType, LV_Configuration: int,
+                 N = [10, 60], launch_site=None):
         super().__init__()
 
         self.ApplyVehicleConfiguration(LV_Configuration)
@@ -517,8 +595,9 @@ class LaunchVehicle_ECI(VLType):
         self.ApplyScenarioDispersionToLV(ScenarioDispersion)
 
         self.N = N
+        minimum_thrust = self.SecondStage_MinThrust_Factor
         self.scaleX = [1e7, 1e7, 1e7, 1e4, 1e4, 1e4, 1e5]
-        self.scaleU = [self.SecondStage_Thrust, self.SecondStage_Thrust, self.SecondStage_Thrust]
+        self.scaleU = [self.SecondStage_Thrust] * 3
         self.scaleT = 100.0
 
         sx = ca.MX.sym('sx')
@@ -551,11 +630,15 @@ class LaunchVehicle_ECI(VLType):
         fz = sfz * self.scaleU[2]
 
         g = self.g0 * self.R0 ** 2 / (x**2 + y**2 + z**2)
-        isp_sym = ca.MX.sym('second_stage_isp')
-        efficiency = (self.SecondStage_MinThrust_IspFactor
-                    + (1.0 - self.SecondStage_MinThrust_IspFactor)
-                    * (ca.norm_2(sym_u) - self.SecondStage_MinThrust_Factor)
-                    / (1.0 - self.SecondStage_MinThrust_Factor))
+        if minimum_thrust == 1.0:
+            isp_sym = ca.MX.sym('second_stage_isp')
+            efficiency = 1.0
+        else:
+            isp_sym = ca.MX.sym('second_stage_isp')
+            efficiency = (self.SecondStage_MinThrust_IspFactor
+                        + (1.0 - self.SecondStage_MinThrust_IspFactor)
+                        * (ca.norm_2(sym_u) - self.SecondStage_MinThrust_Factor)
+                        / (1.0 - self.SecondStage_MinThrust_Factor))
 
         thrust_sym = ca.MX.sym('second_stage_thrust_scale')
 

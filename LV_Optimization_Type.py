@@ -15,6 +15,7 @@ import LV_Type_scaled as LV_Type
 import LV_Plot as LVp
 import pickle
 from LaunchSites import parse_launch_site
+from VehicleDefinitions import allowed_recoveries, vehicle_name
 from FinalManeuver import add_final_maneuver, seed_final_maneuver, orbit_geometry
 
 
@@ -497,7 +498,8 @@ class _SensitivityParameters:
         empty1 = (base.EmptyFirstStageMass / base.FirstStagePropellentMass) * partition * total
         empty1 = empty1 + self.factor(dispersion, 'FirstStage_EmptyMass')
         empty2 = ratio2 * (1 - partition) * total + self.factor(dispersion, 'SecondStage_EmptyMass')
-        return {'stack': empty1 + empty2 + prop1 + prop2 + base.FairingMass,
+        return {'stack': (empty1 + empty2 + prop1 + prop2 + base.FairingMass
+                          + base.KickFullMass),
                 'second_full': empty2 + prop2 + base.FairingMass,
                 'second_empty': empty2,
                 'first_empty': empty1}
@@ -572,6 +574,8 @@ class LV_Optimization(VLType):
                          compute_sensitivities=True):
         if RecoveryStrategy not in {'EXP', 'ASDS', 'RTLS'}:
             raise ValueError(f'Unknown recovery strategy: {RecoveryStrategy}')
+        if RecoveryStrategy not in allowed_recoveries(self.LV_Configuration):
+            raise ValueError(f'{vehicle_name(self.LV_Configuration)} supports expendable missions only.')
         if init_guess is None:
             init_guess = 0.5
         elif isinstance(init_guess, dict):
@@ -621,17 +625,17 @@ class LV_Optimization(VLType):
 
         # First Phase - Booster 
         if payload_mass_predefined > 0.0:
-            payload_mass_scaled = payload_mass_predefined / self.booster.scaleX[4]
+            payload_mass_scaled = payload_mass_predefined / self.booster.PayloadMassScale
         else:
             payload_mass_scaled = opti.variable(1, 1)
             diagnostics.add(phase1, 'Payload mass lower bound', payload_mass_scaled >= 0.0,
-                            scale=self.booster.scaleX[4], unit='kg')
+                            scale=self.booster.PayloadMassScale, unit='kg')
         x1 = opti.variable(self.booster.nx, self.booster.N+1) # [x, z, vx, vz, m]
         u1 = opti.variable(self.booster.nu, self.booster.N) # [T_factor, alpha]
         dt1 = opti.variable(1)
         LaunchAz = opti.variable(1)
 
-        payload_mass = payload_mass_scaled * self.booster.scaleX[4]
+        payload_mass = payload_mass_scaled * self.booster.PayloadMassScale
         if lifted.active:
             dispersed = lifted.masses(self.LV_Configuration, self.ScenarioDispersion)
             stack_mass = dispersed['stack']
@@ -752,7 +756,8 @@ class LV_Optimization(VLType):
                         scale=self.booster.FirstStage_StageSeparationMaxDynamicPressure / 1000., unit='kPa')
         if RecoveryStrategy == 'EXP':
             diagnostics.add(phase1, 'Final mass lower bound',
-                            x1[4,self.booster.N] >= (first_empty + second_full + payload_mass) / self.booster.scaleX[4],
+                            x1[4,self.booster.N] >= (self.eci.EmptyFirstStageMass + self.eci.SecondStage_FullMass
+                                                    + self.eci.KickFullMass + payload_mass) / self.booster.scaleX[4],
                             self.booster.scaleX[4], 'kg')
 
         # Phase 2 - Second Stage, before fairing separation (if needed)
@@ -769,7 +774,8 @@ class LV_Optimization(VLType):
                 ca.vertcat(x1f[0], 0.0, x1f[1]), ca.vertcat(x1f[2], 0.0, x1f[3]), LaunchAz, launch_altitude)
         else:
             eci_pos, eci_vel = self.eci.local_to_eci_func(ca.vertcat(x1f[0], 0.0, x1f[1]), ca.vertcat(x1f[2], 0.0, x1f[3]), LaunchAz)
-        x2_init = ca.vertcat(eci_pos, eci_vel, second_full + payload_mass)
+        x2_init = ca.vertcat(
+            eci_pos, eci_vel, second_full + self.eci.KickFullMass + payload_mass)
         x2_beforeCoast = self.eci.scale_x(x2_init)
         x2_afterCoast = eci_step(x2_beforeCoast, 1e-8*np.ones((self.eci.nu,)), self.eci.SecondStage_CoastTimeAfterSep / self.eci.scaleT)
         
@@ -813,18 +819,26 @@ class LV_Optimization(VLType):
         # Default: parking orbit plus a later-burn propellant reserve. Callers
         # may request direct injection into the supplied deployment orbit.
         x3f = self.eci.unscale_x(x3[:,self.eci.N[1]])
+        uses_kick_maneuver = self.eci.KickPropellantMass > 0.
         direct_injection = bool(Target_Orbit.get('direct_injection', False))
-        saved_isp = self.eci.SecondStage_Vac_Isp
-        try:
-            if lifted.physical_isp is not None:
-                self.eci.SecondStage_Vac_Isp = lifted.physical_isp
-            maneuver = None if direct_injection else add_final_maneuver(opti, diagnostics, self.eci, x3f, Target_Orbit, phase3)
-        finally:
-            self.eci.SecondStage_Vac_Isp = saved_isp
+        maneuver_state = (ca.vertcat(x3f[:6], self.eci.KickFullMass + payload_mass)
+                          if uses_kick_maneuver else x3f)
+        maneuver_isp = self.eci.KickVacIsp if uses_kick_maneuver else lifted.physical_isp
+        maneuver = (None if direct_injection else add_final_maneuver(
+            opti, diagnostics, self.eci, maneuver_state, Target_Orbit, phase3,
+            vacuum_isp=maneuver_isp))
         extra_variables = [] if maneuver is None else list(maneuver['variables'])
-        propellent_mass_for_final_dv = ca.MX(0.) if direct_injection else maneuver['reserve']
+        propellent_mass_for_final_dv = ca.MX(0.) if maneuver is None else maneuver['reserve']
+        if uses_kick_maneuver and maneuver is not None:
+            diagnostics.add(phase3, 'Kick propellant capacity',
+                            propellent_mass_for_final_dv <= self.eci.KickPropellantMass,
+                            self.eci.KickPropellantMass, 'kg')
 
-        x3f_minmass_scaled = (second_empty + payload_mass + propellent_mass_for_final_dv) / self.eci.scaleX[6]
+        retained_kick_mass = (self.eci.KickFullMass if maneuver is None
+                              else self.eci.KickDryMass + propellent_mass_for_final_dv)
+        x3f_minmass_scaled = (second_empty + payload_mass
+                              + (retained_kick_mass if uses_kick_maneuver else propellent_mass_for_final_dv)
+                              ) / self.eci.scaleX[6]
         diagnostics.add(phase3, 'Final mass including orbit-burn reserve',
                         x3[6,self.eci.N[1]] >= x3f_minmass_scaled, self.eci.scaleX[6], 'kg')
         if direct_injection:
@@ -837,7 +851,7 @@ class LV_Optimization(VLType):
             diagnostics.add(phase3, 'Deployment inclination target',
                             angular_momentum[2] / ca.norm_2(angular_momentum)
                             == np.cos(Target_Orbit['i']))
-        
+
     # Phase 4 - Booster Return:
         if RecoveryStrategy != 'EXP':
             reentry_altitude_min = 70000.
@@ -882,7 +896,8 @@ class LV_Optimization(VLType):
                             self.rocket_return.scaleT, 's')
 
             # Set the initial state
-            x4_init_unscaled = ca.vertcat(x1f[0:4], x1f[4] - (second_full + payload_mass))
+            x4_init_unscaled = ca.vertcat(x1f[0:4], x1f[4] - (self.eci.SecondStage_FullMass
+                                                              + self.eci.KickFullMass + payload_mass))
             
             # Boostback phase and ballistic phase
             if RecoveryStrategy == 'RTLS':
@@ -993,7 +1008,9 @@ class LV_Optimization(VLType):
         if payload_mass_predefined < 0:
             cost += -payload_mass # maximize the payload mass and propellant spares
         else:
-            cost += -(x3f[6] - self.eci.SecondStage_EmptyMass - payload_mass - propellent_mass_for_final_dv) # maximize the payload mass and propellant spares
+            retained_mass = (self.eci.KickDryMass if uses_kick_maneuver else 0.)
+            cost += -(x3f[6] - self.eci.SecondStage_EmptyMass - payload_mass
+                      - retained_mass - propellent_mass_for_final_dv)
         opti.minimize(cost)
 
 
@@ -1061,7 +1078,9 @@ class LV_Optimization(VLType):
         nominal_burn = _nominal_orbit_burn(self.eci, nominal_separation, LaunchAz_guess, Target_Orbit)
         final_burn_ratio = float(nominal_burn['delta_v']) / (0.99 * self.eci.SecondStage_Vac_Isp * self.eci.g0)
 
-        if payload_mass_predefined <= 0.0:
+        if payload_mass_predefined <= 0.0 and uses_kick_maneuver:
+            payload_mass_guess = (init_guess['payload_mass'] if isinstance(init_guess, dict) else 200.0)
+        elif payload_mass_predefined <= 0.0:
             alpha = ca.exp(ca.fabs(v_parking-v3_0_guess) / (self.eci.SecondStage_Vac_Isp * self.eci.g0) + final_burn_ratio)
             if type(init_guess) == float:
                 payload_mass_guess = max(0., float(init_guess*(self.eci.SecondStage_FullMass - alpha*self.eci.SecondStage_EmptyMass)/(alpha-1.0)))
@@ -1085,11 +1104,12 @@ class LV_Optimization(VLType):
         else:    
             dm = 0.0
         separation_mass_target = float(self.booster.EmptyFirstStageMass +
-                                       self.eci.SecondStage_FullMass + payload_mass_guess + dm)
+                                       self.eci.SecondStage_FullMass + self.eci.KickFullMass
+                                       + payload_mass_guess + dm)
 
         x1_guess[:,0] = self.booster.scale_x(x0_guess).full().flatten()
         if type(payload_mass_scaled) == ca.MX:
-            opti.set_initial(payload_mass_scaled, payload_mass_guess/self.booster.scaleX[4])
+            opti.set_initial(payload_mass_scaled, payload_mass_guess/self.booster.PayloadMassScale)
         best_stage1 = _BestInitialGuess()
         iter=0
         while iter < 30:
@@ -1156,12 +1176,15 @@ class LV_Optimization(VLType):
         LaunchAz_guess = _initial_launch_azimuth(self.eci, x1f_guess, Target_Orbit['i'])
         nominal_burn = _nominal_orbit_burn(self.eci, x1f_guess, LaunchAz_guess, Target_Orbit)
         final_burn_ratio = float(nominal_burn['delta_v']) / (0.99 * self.eci.SecondStage_Vac_Isp * self.eci.g0)
-        m3_final = float(self.eci.SecondStage_EmptyMass + payload_mass_guess) * np.expm1(final_burn_ratio)
+        m3_final = (0. if uses_kick_maneuver else
+                    float(self.eci.SecondStage_EmptyMass + payload_mass_guess)
+                    * np.expm1(final_burn_ratio))
         opti.set_initial(LaunchAz, LaunchAz_guess)
         pos, vel = self.eci.local_to_eci_func(
             ca.vertcat(x1f_guess[0], 0.0, x1f_guess[1]),
             ca.vertcat(x1f_guess[2], 0.0, x1f_guess[3]), LaunchAz_guess)
-        x2_init = ca.vertcat(pos, vel, self.eci.SecondStage_FullMass + payload_mass_guess)
+        x2_init = ca.vertcat(pos, vel, self.eci.SecondStage_FullMass
+                            + self.eci.KickFullMass + payload_mass_guess)
         # Match the constraint: separate, transform to ECI, then coast until ignition.
         x2_guess[:,0] = self.eci.dynamics_kp1(
             self.eci.scale_x(x2_init), 1e-8*np.ones(self.eci.nu),
@@ -1199,7 +1222,8 @@ class LV_Optimization(VLType):
         dt3_guess = 370.0/self.eci.N[1]/self.eci.scaleT
         x3_initial = x2_guess[:,-1].copy()
         x3_initial[6] -= self.eci.FairingMass / self.eci.scaleX[6]
-        minimum_stage3_mass = float(m3_final + self.eci.SecondStage_EmptyMass + payload_mass_guess)
+        minimum_stage3_mass = float(m3_final + self.eci.SecondStage_EmptyMass
+                                    + self.eci.KickFullMass + payload_mass_guess)
         best_stage3 = _BestInitialGuess()
         iter=0
 
@@ -1495,7 +1519,7 @@ class LV_Optimization(VLType):
 
         if type(init_guess) == dict:
             if type(payload_mass_scaled) == ca.MX:
-                opti.set_initial(payload_mass_scaled, init_guess['payload_mass']/self.booster.scaleX[4])
+                opti.set_initial(payload_mass_scaled, init_guess['payload_mass']/self.booster.PayloadMassScale)
             opti.set_initial(dt1, init_guess['dt1']/self.booster.scaleT)
             opti.set_initial(dt2, init_guess['dt2']/self.eci.scaleT)
             opti.set_initial(dt3, init_guess['dt3']/self.eci.scaleT)
@@ -1586,7 +1610,7 @@ class LV_Optimization(VLType):
             if lifted.active:
                 outputs = {'performance_kg': x3f[6] - propellent_mass_for_final_dv}
                 if type(payload_mass_scaled) == ca.MX:
-                    outputs['payload_kg'] = payload_mass_scaled * self.booster.scaleX[4]
+                    outputs['payload_kg'] = payload_mass_scaled * self.booster.PayloadMassScale
                 try:
                     sensitivity_derivatives = active_set_sensitivity(
                         opti, sol, lifted.theta, lifted.names, outputs)
@@ -1630,7 +1654,7 @@ class LV_Optimization(VLType):
             LV_plot.plot_close()
 
         if type(payload_mass_scaled) == ca.MX:
-            payload_mass_sol = payload_mass_scaled_sol * self.booster.scaleX[4]
+            payload_mass_sol = payload_mass_scaled_sol * self.booster.PayloadMassScale
         else:
             payload_mass_scaled_sol = payload_mass
             payload_mass_sol = payload_mass_scaled_sol
@@ -1678,36 +1702,6 @@ class LV_Optimization(VLType):
             else:
                 x4_0_sol = self.rocket_return.unscale_x(x4_0_scaled_sol).full().flatten()
 
-        if 0:
-            g_expr = opti.debug.g  # Symbolic expression for all constraints
-            g_func = ca.Function("g_func", [opti.x], [g_expr])
-            x_val = opti.debug.value(opti.x)
-            g_val = g_func(x_val).full().flatten()
-
-            lbg = opti.debug.lbg
-            ubg = opti.debug.ubg # Evaluates g at solution
-
-            tol = 1e-3
-            print("Significant constraint residuals (> 1e-6):")
-            for i, val in enumerate(g_val):
-                lb = lbg[i]
-                ub = ubg[i]
-                if val < lb - tol or val > ub + tol:
-                    # print(f"  g[{i}] = {val:.4e}, bounds = [{lb:.4e}, {ub:.4e}]")
-                    print(f"  g[{i}] = {val:.4e}")
-                    # print(g_expr[i])
-
-            f_expr = opti.f  # symbolic expression for cost
-            f_func = ca.Function("f_func", [opti.x], [f_expr])
-            f_val = f_func(opti.debug.value(opti.x)).full().flatten()
-            print(f"True objective value at solution: {f_val[0]:.6e}")
-
-            g = opti.debug.g
-            J = ca.jacobian(g, opti.x)
-            J_func = ca.Function("J", [opti.x], [J])
-            J_val = J_func(opti.debug.value(opti.x))
-            print("Jacobian max:", np.max(np.abs(J_val.full())))
-
         # save the solution
         self.Solution = {}
         self.Solution['solution_units'] = 'SI'
@@ -1727,7 +1721,11 @@ class LV_Optimization(VLType):
         self.Solution['payload_mass'] = payload_mass_sol
         self.Solution['propellant_mass_for_final_dv'] = float(propellent_mass_for_final_dv_sol)
         value = sol.value if solve_error is None else opti.debug.value
-        self.Solution['final_burn_delta_v'] = 0. if direct_injection else float(value(maneuver['delta_v']))
+        self.Solution['final_burn_delta_v'] = (0. if maneuver is None
+                                               else float(value(maneuver['delta_v'])))
+        if uses_kick_maneuver:
+            self.Solution['kick_propellant_remaining'] = float(
+                self.eci.KickPropellantMass - propellent_mass_for_final_dv_sol)
         if maneuver is not None:
             self.Solution['final_burn_coast_angle'] = float(value(maneuver['coast_angle']))
             self.Solution['final_burn_position'] = np.asarray(value(maneuver['position'])).ravel()
@@ -1834,6 +1832,7 @@ class LV_Optimization(VLType):
         v3_desired = ca.sqrt(self.eci.mu * (2.0 / apogee3_sol[-1] - 1.0 / Target_Orbit["a"]))
         propellent_mass_for_final_dv3 = x3_sol[6,self.eci.N[1]] * (1.0 - ca.exp((v3_apogee - v3_desired) / (self.eci.SecondStage_Vac_Isp * self.eci.g0)))
         actual_apogee3 = Target_Orbit["a"] * (1.0 + Target_Orbit["e"])
+
 
         if RecoveryStrategy != 'EXP':
             if RecoveryStrategy == 'RTLS':
@@ -1968,7 +1967,6 @@ class LV_Optimization(VLType):
         self.Solution['i3_sol'] = i3_sol
         self.Solution['Isp3_sol'] = Isp3_sol
         self.Solution['Alpha3_sol'] = Alpha3_sol
-
         if RecoveryStrategy != 'EXP':
             if RecoveryStrategy == 'RTLS':
                 t4_vec = np.vstack((t4_coast_vec[:-1], t4_boostback_vec, t4_ballistic_vec, t4_reentry_vec, t4_before_landing_vec, t4_landing_vec))

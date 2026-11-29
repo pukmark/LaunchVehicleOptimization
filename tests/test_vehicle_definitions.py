@@ -1,6 +1,8 @@
 """Custom vehicles survive editor, worker, model, and GUI-state boundaries."""
 from copy import deepcopy
 from dataclasses import asdict, fields
+import contextlib
+import io
 import json
 from pathlib import Path
 import tempfile
@@ -13,6 +15,7 @@ import numpy as np
 from DispersionFit import default_fit_bounds, _solve_candidate
 from GUIState import read_gui_state, write_gui_state
 from LV_Optimization_Type import LV_Optimization
+from LV_Optimization_Type import _complete_initial_solution
 from LV_Type_scaled import DispesrionFactorsType, VLType
 from OptimizationGUI import (ComparisonCase, OptimizationApp, nominal_dispersion_values,
                              nominal_request, run_optimization, worker)
@@ -20,6 +23,7 @@ from VehicleDefinitions import (BUILTIN_VEHICLES, VEHICLE_PARAMETERS, vehicle_ca
                                 vehicle_editor_values, vehicle_from_editor, vehicle_name,
                                 validate_vehicle_definition, read_vehicle_definition,
                                 write_vehicle_definition, migrate_builtin_vehicles)
+from LaunchSites import LAUNCH_SITES
 
 
 class VehicleDefinitionTests(unittest.TestCase):
@@ -31,7 +35,8 @@ class VehicleDefinitionTests(unittest.TestCase):
         common_or_derived = {'LaunchLatitude', 'LaunchLongitude', 'LaunchAltitude', 'g0',
                              'R0', 'e', 'omega_earth', 'mu', 'Sref', 'LV_total_mass',
                              'FirstStage_EmptyMass', 'SecondStage_EmptyMass',
-                             'SecondStage_FullMass', 'TotalPropellentMass'}
+                             'SecondStage_FullMass', 'KickFullMass', 'TotalPropellentMass',
+                             'PayloadMassScale'}
         physical = {field.name for field in fields(VLType) if field.type is float}
         self.assertEqual(set(VEHICLE_PARAMETERS), physical - common_or_derived)
 
@@ -88,6 +93,124 @@ class VehicleDefinitionTests(unittest.TestCase):
         reused.ApplyVehicleConfiguration(5)
         for name in VEHICLE_PARAMETERS:
             self.assertAlmostEqual(getattr(reused, name), getattr(model.booster, name))
+
+    def test_electron_builtin_has_impulsive_kick_and_expendable_capability(self):
+        configuration = vehicle_catalog()['Electron']
+        self.assertEqual(configuration, 6)
+        model = LV_Optimization(DispesrionFactorsType(), configuration,
+                                launch_site={'name': 'Rocket Lab LC-1 (Mahia)',
+                                             'latitude': '-39.262', 'longitude': '177.865',
+                                             'altitude': '0'})
+        self.assertFalse(hasattr(model, 'kick'))
+        self.assertAlmostEqual(model.booster.LV_total_mass, 13000.)
+        self.assertEqual(model.booster.PayloadMassScale, 2000.)
+        for other_configuration in range(1, 6):
+            other = VLType()
+            other.ApplyVehicleConfiguration(other_configuration)
+            self.assertEqual(other.PayloadMassScale, 100000.)
+        self.assertAlmostEqual(model.booster.EmptyFirstStageMass, 1713.4707590979524)
+        self.assertAlmostEqual(model.booster.FirstStagePropellentMass, 8677.249213356095)
+        self.assertAlmostEqual(model.booster.EmptySecondStageMass, 240.)
+        self.assertAlmostEqual(model.booster.SecondStagePropellentMass, 2235.280027545952)
+        self.assertAlmostEqual(model.booster.FirstStage_SL_Isp, 325.70656095647684)
+        self.assertAlmostEqual(model.booster.SecondStage_Vac_Isp, 363.22886400597224)
+        self.assertAlmostEqual(model.booster.FirstStage_Cd0,
+                               .58 / (np.pi * (.5 * model.booster.Diameter)**2))
+        self.assertAlmostEqual(model.booster.SecondStage_CoastTimeAfterSep, 0.5)
+        self.assertAlmostEqual(model.booster.KickDryMass, 40.)
+        self.assertAlmostEqual(model.booster.KickPropellantMass, 50.)
+        self.assertAlmostEqual(model.booster.KickVacIsp, 290.)
+        request = nominal_request(asdict(DispesrionFactorsType()), configuration, 'EXP')
+        self.assertEqual(request['recovery'], 'EXP')
+        with self.assertRaisesRegex(ValueError, 'expendable missions only'):
+            nominal_request(asdict(DispesrionFactorsType()), configuration, 'ASDS')
+
+    def test_electron_definition_round_trips_editor_export(self):
+        definition = vehicle_from_editor('Electron export', vehicle_editor_values(6))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'electron.json'
+            write_vehicle_definition(path, definition)
+            restored = read_vehicle_definition(path)
+        self.assertEqual(restored, definition)
+        restored_model = VLType()
+        restored_model.ApplyVehicleConfiguration(restored)
+        builtin_model = VLType()
+        builtin_model.ApplyVehicleConfiguration(6)
+        for name in VEHICLE_PARAMETERS:
+            self.assertAlmostEqual(getattr(restored_model, name), getattr(builtin_model, name))
+
+    def test_legacy_vehicle_definition_gains_disabled_kick(self):
+        legacy = deepcopy(self.definition)
+        for name in ('KickDryMass', 'KickPropellantMass', 'KickVacIsp'):
+            del legacy['parameters'][name]
+        validated = validate_vehicle_definition(legacy)
+        self.assertTrue(all(validated['parameters'][name] == 0.
+                            for name in ('KickDryMass', 'KickPropellantMass', 'KickVacIsp')))
+
+    def test_electron_warm_start_uses_only_ascent_phases(self):
+        model = LV_Optimization(DispesrionFactorsType(), 6)
+        warm = {'payload_mass': 50., 'dt1': 1., 'dt2': 1., 'dt3': 1.,
+                'LaunchAz': 0.,
+                'x1': np.ones((model.booster.nx, model.booster.N + 1)),
+                'u1': np.ones((model.booster.nu, model.booster.N)),
+                'x2': np.ones((model.eci.nx, model.eci.N[0] + 1)),
+                'u2': np.ones((model.eci.nu, model.eci.N[0])),
+                'x3': np.ones((model.eci.nx, model.eci.N[1] + 1)),
+                'u3': np.ones((model.eci.nu, model.eci.N[1]))}
+        self.assertTrue(_complete_initial_solution(model, warm, 'EXP'))
+        del warm['u3']
+        self.assertFalse(_complete_initial_solution(model, warm, 'EXP'))
+
+    def test_electron_stage_separations_preserve_expected_mass(self):
+        class InitialValues:
+            def __init__(self, opti):
+                self.opti = opti
+
+            def value(self, expression):
+                return self.opti.debug.value(expression, self.opti.initial())
+
+        model = LV_Optimization(DispesrionFactorsType(), 6)
+        radius = model.eci.R0 + 200000.
+        with patch.object(ca.Opti, 'solve', lambda opti: InitialValues(opti)), \
+             patch.object(ca.Opti, 'return_status', return_value='test'), \
+             patch.object(ca.Opti, 'stats', return_value={'success': True}), \
+             contextlib.redirect_stdout(io.StringIO()):
+            result = model.SolveOptimiztion(
+                RecoveryStrategy='EXP', payload_mass_predefined=50.,
+                Target_Orbit={'apogee': radius, 'perigee': radius, 'i': np.deg2rad(45.)},
+                print_ipopt=False, output_dir=None, initial_guess_diagnostics=False)
+        self.assertAlmostEqual(result['x2'][6, 0],
+                               model.eci.SecondStage_FullMass + model.eci.KickFullMass + 50.,
+                               places=5)
+        self.assertAlmostEqual(result['x3'][6, 0],
+                               result['x2'][6, -1] - model.eci.FairingMass, places=6)
+        self.assertNotIn('x_kick', result)
+        self.assertIn('kick_propellant_remaining', result)
+        self.assertLessEqual(result['propellant_mass_for_final_dv'], model.eci.KickPropellantMass)
+        self.assertIn('final_burn_velocity_after', result)
+
+    def test_existing_two_stage_builtins_keep_kick_disabled(self):
+        for configuration in range(1, 6):
+            with self.subTest(configuration=configuration):
+                model = VLType()
+                model.ApplyVehicleConfiguration(configuration)
+                self.assertEqual(model.KickFullMass, 0.)
+                legacy_total = (model.EmptyFirstStageMass + model.FirstStagePropellentMass
+                                + model.EmptySecondStageMass + model.SecondStagePropellentMass
+                                + model.FairingMass)
+                self.assertAlmostEqual(model.LV_total_mass, legacy_total)
+        reused = VLType()
+        reused.ApplyVehicleConfiguration(6)
+        reused.ApplyVehicleConfiguration(1)
+        fresh = VLType()
+        for name in VEHICLE_PARAMETERS:
+            self.assertAlmostEqual(getattr(reused, name), getattr(fresh, name))
+
+    def test_rocket_lab_launch_site_presets(self):
+        self.assertEqual(LAUNCH_SITES['Rocket Lab LC-1 (Mahia)'], (-39.262, 177.865, 0.))
+        self.assertEqual(LAUNCH_SITES['Rocket Lab LC-2 (Wallops)'], (37.834, -75.488, 0.))
+        self.assertEqual(LAUNCH_SITES['Pacific Spaceport Complex – Alaska (Kodiak)'],
+                         (57.4353, -152.3393, 0.))
 
     def test_saved_matching_vehicle_is_promoted_without_changing_history(self):
         definition = vehicle_from_editor('Falcon 9 True', vehicle_editor_values(5))

@@ -31,7 +31,8 @@ from TrajectoryCSV import export_trajectory_csv
 from VehicleDefinitions import (VEHICLE_PARAMETERS, BUILTIN_VEHICLES, VEHICLE_PARAMETER_GROUPS, vehicle_catalog,
                                 vehicle_editor_values, vehicle_from_editor, vehicle_name,
                                 read_vehicle_definition, write_vehicle_definition,
-                                validate_vehicle_definition, migrate_builtin_vehicles)
+                                validate_vehicle_definition, migrate_builtin_vehicles,
+                                allowed_recoveries)
 from LV_Type_scaled import DispesrionFactorsType, VLType
 from TelemetryFrames import local_to_ecef_velocity, eci_to_ecef_velocity
 from Trajectory3D import (draw_trajectory_3d, maneuver_summary_text, second_burn_history,
@@ -49,7 +50,8 @@ PROJECT_DIR = Path(__file__).resolve().parent
 RECOVERY = {"EXP — Expendable": "EXP", "ASDS — Drone ship": "ASDS",
             "RTLS — Return to launch site": "RTLS"}
 VEHICLES = BUILTIN_VEHICLES
-RESULT_TABS = ("Summery", "First stage", "S1 details", "Second stage", "S2 propulsion", "S2 orbit", "3D trajectory", "Booster", "Booster 2", "Paper figures")
+RESULT_TABS = ("Summery", "First stage", "S1 details", "Second stage", "S2 propulsion", "S2 orbit",
+               "3D trajectory", "Booster", "Booster 2", "Paper figures")
 MULTIPLIERS = {"FirstStageIsp", "SecondStageIsp", "FirstStageThrust",
                "SecondStageThrust", "FirstStageCx0", "BoosterStageCx0", "AtmosphereDensity"}
 
@@ -190,6 +192,8 @@ def parse_payload_mass(value):
 def nominal_request(values, configuration=1, recovery="EXP", orbit_values=None, payload_mass=-1, launch_site=None):
     if recovery not in RECOVERY.values():
         raise ValueError("Unknown recovery strategy.")
+    if recovery not in allowed_recoveries(configuration):
+        raise ValueError(f"{vehicle_name(configuration)} supports expendable missions only.")
     site = parse_launch_site(launch_site)
     dispersion = parse_dispersion(values, configuration)
     if 6378137.0 + site["altitude"] + dispersion.LaunchAltDelta <= 0:
@@ -275,9 +279,11 @@ def second_stage_propellant_remaining(solution, request=None):
     model.ApplyVehicleConfiguration(configuration)
     dispersion = solution.get("dispersion", request.get("dispersion", {}))
     model.ApplyScenarioDispersionToLV(DispesrionFactorsType(**dispersion))
+    final_burn_reserve = (0. if model.KickPropellantMass > 0.
+                          else float(solution["propellant_mass_for_final_dv"]))
     remaining = (float(np.asarray(solution["x3"])[6, -1])
                  - float(solution["payload_mass"]) - model.SecondStage_EmptyMass
-                 - float(solution["propellant_mass_for_final_dv"]))
+                 - model.KickFullMass - final_burn_reserve)
     if not np.isfinite(remaining):
         return None
     # Avoid displaying negative zero from solver tolerances at 0.1 kg precision.
@@ -741,6 +747,8 @@ class OptimizationApp:
             combo.grid(row=row, column=1, sticky="ew", pady=4)
             if row == 0:
                 self.vehicle_combo = combo
+            else:
+                self.recovery_combo = combo
             self.controls.append((combo, "readonly"))
         vehicle_actions = ttk.Frame(settings)
         vehicle_actions.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 4))
@@ -831,6 +839,7 @@ class OptimizationApp:
         self.vehicle.trace_add("write", self.inputs_changed)
         self.vehicle.trace_add("write", self.refresh_dispersion_nominals)
         self.vehicle.trace_add("write", self.refresh_vehicle_actions)
+        self.vehicle.trace_add("write", self.refresh_recovery_choices)
         self.refresh_vehicle_actions()
         self.site_variables['altitude'].trace_add("write", self.refresh_dispersion_nominals)
         self.refresh_dispersion_nominals()
@@ -1174,6 +1183,16 @@ class OptimizationApp:
             self.status.set(f"{self.cases[self.selected_case].name}: inputs changed — run to apply.")
             self.schedule_save()
 
+    def refresh_recovery_choices(self, *args):
+        """Constrain built-ins such as Electron to their physical recovery modes."""
+        if not hasattr(self, 'recovery_combo') or self.vehicle.get() not in self.vehicles:
+            return
+        permitted = set(allowed_recoveries(self.vehicles[self.vehicle.get()]))
+        labels = [label for label, value in RECOVERY.items() if value in permitted]
+        self.recovery_combo.configure(values=labels)
+        if RECOVERY.get(self.recovery.get()) not in permitted:
+            self.recovery.set(labels[0])
+
     def select_case(self, index):
         if self.process is not None:
             self.case_selection.set(self.selected_case)
@@ -1414,7 +1433,8 @@ class OptimizationApp:
                                           for case in displayed])
                 self.canvases[phase].draw_idle()
                 continue
-            channels = telemetry.channels(phase_group(phase), primary) if telemetry else {}
+            group = phase_group(phase)
+            channels = telemetry.channels(group, primary) if telemetry else {}
             speed_frame = "ECEF" if any(key in channels for key in ("speed", "vx", "vy", "vz")) else "Inertial"
             phase_cases = [case for case in displayed if phase != "Booster" or "x4" in case.result]
             if not phase_cases:

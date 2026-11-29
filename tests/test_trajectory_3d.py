@@ -46,6 +46,22 @@ class Trajectory3DTests(unittest.TestCase):
         self.assertTrue(np.isfinite(orbit['points']).all())
         np.testing.assert_allclose(np.linalg.norm(orbit['points'], axis=1), radius)
 
+    def test_impulsive_kick_supplies_final_orbit_and_summary(self):
+        solution, target = elliptic_case()
+        parking, expected = solution_orbits(solution, target)
+        solution.update(configuration=6, direct_injection=False,
+                        kick_propellant_remaining=20.,
+                        final_burn_position=expected['burn_position'],
+                        final_burn_velocity_before=expected['velocity_before'],
+                        final_burn_velocity_after=expected['velocity_after'])
+        _, final = solution_orbits(solution, target)
+        self.assertAlmostEqual(final['apogee'], target['apogee'])
+        self.assertAlmostEqual(final['perigee'], target['perigee'])
+        self.assertAlmostEqual(final['delta_v'], expected['delta_v'])
+        self.assertIn('momentary kick impulse', maneuver_summary_text(solution, target))
+        self.assertIn('Kick propellant remaining: 20.00 kg',
+                      case_results_text(solution, 'Electron', parking, final))
+
     def test_final_burn_at_parking_apogee_matches_saved_speed_and_target(self):
         solution, target = elliptic_case()
         original = deepcopy(solution)

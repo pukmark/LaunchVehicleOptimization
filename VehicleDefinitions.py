@@ -7,7 +7,8 @@ from pathlib import Path
 import tempfile
 
 
-BUILTIN_VEHICLES = {"Falcon 9": 1, "Starship": 2, "Starship V3": 3, "New Glenn": 4, "Falcon 9 True": 5}
+BUILTIN_VEHICLES = {"Falcon 9": 1, "Starship": 2, "Starship V3": 3, "New Glenn": 4,
+                    "Falcon 9 True": 5, "Electron": 6}
 TONNE_FORCE = 1000. * 9.80665
 # Attribute, display label, display unit, conversion from display units to SI.
 VEHICLE_PARAMETER_GROUPS = {
@@ -31,6 +32,11 @@ VEHICLE_PARAMETER_GROUPS = {
         ("SecondStage_Vac_Isp", "Second-stage vacuum Isp", "s", 1.),
         ("SecondStage_MinThrust_Factor", "Second-stage minimum throttle", "fraction", 1.),
         ("SecondStage_MinThrust_IspFactor", "Second-stage Isp at minimum throttle", "fraction", 1.),
+    ),
+    "Impulsive kick maneuver": (
+        ("KickDryMass", "Kick hardware dry mass", "t", 1000.),
+        ("KickPropellantMass", "Kick propellant mass", "t", 1000.),
+        ("KickVacIsp", "Kick vacuum Isp", "s", 1.),
     ),
     "Ascent aerodynamics": (
         ("FirstStage_CLa", "First-stage lift slope", "1/rad", 1.),
@@ -59,7 +65,12 @@ NONNEGATIVE_PARAMETERS = {
     "FairingMass", "FirstStage_Ae", "FirstStage_CLa", "FirstStage_Cd0", "FirstStage_Cda2",
     "FairingSeparationAltitude", "Booster_Cd0",
     "Booster_k_empirical", "SecondStage_CoastTimeAfterSep",
+    "KickDryMass", "KickPropellantMass", "KickVacIsp",
 }
+KICK_PARAMETERS = ('KickDryMass', 'KickPropellantMass', 'KickVacIsp')
+LEGACY_KICK_PARAMETERS = {'ThirdStage_EmptyMass': 'KickDryMass',
+                          'ThirdStage_PropellentMass': 'KickPropellantMass',
+                          'ThirdStage_Vac_Isp': 'KickVacIsp'}
 
 
 def validate_vehicle_definition(definition):
@@ -75,8 +86,17 @@ def validate_vehicle_definition(definition):
     supplied = definition['parameters']
     # Older files included two unused booster coefficients removed from the model.
     if isinstance(supplied, dict):
-        supplied = {key: value for key, value in supplied.items()
-                    if key not in ('Booster_Cda2', 'Booster_CLa')}
+        retired = ('Booster_Cda2', 'Booster_CLa', 'ThirdStage_Thrust',
+                   'ThirdStage_MinThrust_Factor', 'ThirdStage_MinThrust_IspFactor',
+                   'ThirdStage_CoastTimeAfterSep')
+        supplied = {key: value for key, value in supplied.items() if key not in retired}
+        for old, new in LEGACY_KICK_PARAMETERS.items():
+            if old in supplied:
+                if new not in supplied:
+                    supplied[new] = supplied[old]
+                supplied.pop(old)
+        if not any(key in supplied for key in KICK_PARAMETERS):
+            supplied.update({key: 0. for key in KICK_PARAMETERS})
     if not isinstance(supplied, dict) or set(supplied) != set(VEHICLE_PARAMETERS):
         raise ValueError("Custom vehicle parameters must contain exactly all fields shown in the editor.")
     parameters = {}
@@ -96,7 +116,18 @@ def validate_vehicle_definition(definition):
         if key == 'FirstStage_MaxAlpha' and value > math.pi / 2:
             raise ValueError("Maximum angle of attack cannot exceed 90 degrees.")
         parameters[key] = value
+    enabled = parameters['KickPropellantMass'] > 0.
+    required = ('KickDryMass', 'KickVacIsp')
+    if enabled and any(parameters[name] <= 0. for name in required):
+        raise ValueError('An enabled kick maneuver requires positive dry mass and Isp.')
+    if not enabled and any(parameters[name] != 0. for name in KICK_PARAMETERS):
+        raise ValueError('Set all kick-maneuver fields to zero when kick propellant mass is zero.')
     return {'name': name, 'parameters': parameters}
+
+
+def allowed_recoveries(configuration):
+    """Return recovery strategies supported by a built-in or custom vehicle."""
+    return ('EXP',) if configuration == BUILTIN_VEHICLES['Electron'] else ('EXP', 'ASDS', 'RTLS')
 
 
 def vehicle_editor_values(configuration):
