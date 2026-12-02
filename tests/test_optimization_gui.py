@@ -24,7 +24,8 @@ from OptimizationGUI import (
     DispesrionFactorsType, OptimizationApp, draw_phase, nominal_request,
     parse_dispersion, parse_target_orbit, run_optimization, worker,
     orbital_diagnostics, thrust_velocity_angle, second_stage_propellant_remaining,
-    default_case_inputs, RECOVERY, VEHICLES, VLType, stage_two_speed_acceleration, ComparisonCase,
+    default_case_inputs, RECOVERY, VEHICLES, VLType, stage_two_net_acceleration,
+    first_stage_physical_thrust, ComparisonCase,
 )
 
 
@@ -434,7 +435,7 @@ class DiagnosticTests(unittest.TestCase):
 
 
 class SimulationAccelerationTests(unittest.TestCase):
-    def test_gravity_only_speed_change_is_signed_not_specific_acceleration(self):
+    def test_gravity_only_net_acceleration_includes_gravity(self):
         # Radial ballistic ascent in a constant-g test trajectory, with no thrust.
         time = np.array([0., 1., 3.])
         state = np.zeros((7, 3))
@@ -442,21 +443,19 @@ class SimulationAccelerationTests(unittest.TestCase):
         state[3] = 100 - 9.8*time
         state[6] = 1000
         solution = {"t2_vec": time, "x2": state, "acc2_sol": np.zeros(2)}
-        np.testing.assert_allclose(stage_two_speed_acceleration(solution, 2),
-                                   [np.nan, -9.8, -9.8], equal_nan=True)
+        np.testing.assert_allclose(stage_two_net_acceleration(solution, 2),
+                                   [np.nan, 9.8, 9.8], equal_nan=True)
 
-    def test_ecef_stationary_trajectory_and_separation_boundary(self):
-        from LV_Type_scaled import VLType
+    def test_vector_acceleration_magnitude_and_separation_boundary(self):
         for number, times in ((2, [0., 1., 2.]), (3, [2., 4., 7.])):
             t = np.array(times)
-            angle = VLType.omega_earth*t
-            radius = VLType.R0 + 200000
             state = np.zeros((7, 3))
-            state[0], state[1] = radius*np.cos(angle), radius*np.sin(angle)
-            state[3], state[4] = -VLType.omega_earth*state[1], VLType.omega_earth*state[0]
+            elapsed = t - t[0]
+            state[3] = 3 * elapsed
+            state[4] = 4 * elapsed
             solution = {f"t{number}_vec": t, f"x{number}": state}
-            np.testing.assert_allclose(stage_two_speed_acceleration(solution, number, "ECEF"),
-                                       [np.nan, 0., 0.], atol=1e-10, equal_nan=True)
+            np.testing.assert_allclose(stage_two_net_acceleration(solution, number),
+                                       [np.nan, 5., 5.], atol=1e-10, equal_nan=True)
 
 
 class ResultRenderingTests(unittest.TestCase):
@@ -632,6 +631,10 @@ class ResultRenderingTests(unittest.TestCase):
                         np.testing.assert_allclose(figure.axes[6].lines[0].get_ydata(), expected)
                     if phase == "Second stage":
                         np.testing.assert_allclose(figure.axes[3].lines[0].get_ydata(), np.linalg.norm(solution["u2"], axis=0) / 1000)
+                    if phase == "First stage":
+                        np.testing.assert_allclose(figure.axes[4].lines[0].get_ydata(),
+                                                   first_stage_physical_thrust(solution) / 1000.)
+                        self.assertEqual(figure.axes[4].get_ylabel(), "Thrust [kN]")
                     if phase == "S1 details":
                         np.testing.assert_allclose(figure.axes[0].lines[0].get_xdata(), solution["t1_vec"][:-1])
                         np.testing.assert_allclose(figure.axes[0].lines[0].get_ydata(), solution["Isp1_sol"])
@@ -640,6 +643,11 @@ class ResultRenderingTests(unittest.TestCase):
                         self.assertEqual(len(figure.axes[0].lines), 2 +
                                          (second_burn_history(solution, self.requests[recovery]['target_orbit']) is not None))
                         np.testing.assert_allclose(figure.axes[0].lines[1].get_xdata(), solution["t3_vec"][:-1])
+                        np.testing.assert_allclose(figure.axes[1].lines[0].get_ydata(),
+                                                   stage_two_net_acceleration(solution, 2))
+                        np.testing.assert_allclose(figure.axes[1].lines[1].get_ydata(),
+                                                   stage_two_net_acceleration(solution, 3))
+                        self.assertEqual(figure.axes[1].get_title(), "Net acceleration (ECI)")
                         np.testing.assert_allclose(figure.axes[3].lines[0].get_ydata(), solution["u2"][0] / 1000)
                     if phase == "S2 orbit":
                         np.testing.assert_allclose(figure.axes[0].lines[0].get_ydata(), np.linalg.norm(solution["x2"][:3], axis=0) / 1000)
@@ -1385,17 +1393,14 @@ class ResultRenderingTests(unittest.TestCase):
             acceleration_lines = {line.get_label(): line for line in app.figures["S1 details"].axes[1].lines}
             np.testing.assert_allclose(acceleration_lines["Telemetry · CSV"].get_ydata(), np.array([2, 3]) * 9.80665)
             self.assertNotIn("Telemetry · dv/dt (ECEF)", acceleration_lines)
-            from TelemetryFrames import eci_to_ecef_velocity
             second_acceleration = app.figures["S2 propulsion"].axes[1]
             for curve, number in zip(second_acceleration.lines[:2], (2, 3)):
-                t = np.asarray(saved_result[f"t{number}_vec"]).ravel()
-                x = saved_result[f"x{number}"]
-                speed = np.linalg.norm(eci_to_ecef_velocity(x[:3], x[3:6], t), axis=0)
-                np.testing.assert_allclose(curve.get_ydata()[1:], np.diff(speed) / np.diff(t))
-                self.assertIn("incl. gravity", curve.get_label())
-            self.assertEqual(second_acceleration.get_title(), "Speed acceleration (ECEF, includes gravity)")
-            np.testing.assert_allclose(app.figures["S2 propulsion"].axes[1].lines[-1].get_ydata(),
-                                       [np.nan, 10], equal_nan=True)
+                np.testing.assert_allclose(curve.get_ydata(),
+                                           stage_two_net_acceleration(saved_result, number))
+                self.assertIn("||dv/dt||", curve.get_label())
+            self.assertEqual(second_acceleration.get_title(), "Net acceleration (ECI)")
+            derived = {curve.get_label(): curve for curve in second_acceleration.lines}["Telemetry · dv/dt (ECEF)"]
+            np.testing.assert_allclose(derived.get_ydata(), [np.nan, 10], equal_nan=True)
             second = app.figures["Second stage"].axes[1]
             self.assertEqual(second.get_title(), "ECEF speed")
             state = saved_result["x2"]

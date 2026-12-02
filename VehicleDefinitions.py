@@ -26,11 +26,13 @@ VEHICLE_PARAMETER_GROUPS = {
         ("FirstStage_SL_Thrust", "First-stage sea-level thrust", "tf", TONNE_FORCE),
         ("FirstStage_Vac_Thrust", "First-stage vacuum thrust", "tf", TONNE_FORCE),
         ("FirstStage_MinThrust_Factor", "First-stage minimum throttle", "fraction", 1.),
+        ("FirstStage_MaxThrust_Factor", "First-stage maximum throttle", "fraction", 1.),
         ("FirstStage_MinThrust_IspFactor", "First-stage Isp at minimum throttle", "fraction", 1.),
         ("FirstStage_Ae", "First-stage total nozzle exit area", "m²", 1.),
         ("SecondStage_Thrust", "Second-stage thrust", "tf", TONNE_FORCE),
         ("SecondStage_Vac_Isp", "Second-stage vacuum Isp", "s", 1.),
         ("SecondStage_MinThrust_Factor", "Second-stage minimum throttle", "fraction", 1.),
+        ("SecondStage_MaxThrust_Factor", "Second-stage maximum throttle", "fraction", 1.),
         ("SecondStage_MinThrust_IspFactor", "Second-stage Isp at minimum throttle", "fraction", 1.),
     ),
     "Impulsive kick maneuver": (
@@ -97,6 +99,8 @@ def validate_vehicle_definition(definition):
                 supplied.pop(old)
         if not any(key in supplied for key in KICK_PARAMETERS):
             supplied.update({key: 0. for key in KICK_PARAMETERS})
+        supplied.setdefault('FirstStage_MaxThrust_Factor', 1.0)
+        supplied.setdefault('SecondStage_MaxThrust_Factor', 1.0)
     if not isinstance(supplied, dict) or set(supplied) != set(VEHICLE_PARAMETERS):
         raise ValueError("Custom vehicle parameters must contain exactly all fields shown in the editor.")
     parameters = {}
@@ -111,11 +115,14 @@ def validate_vehicle_definition(definition):
             raise ValueError(f"{label}: enter a finite number.")
         if value < 0 or value == 0 and key not in NONNEGATIVE_PARAMETERS:
             raise ValueError(f"{label}: must be {'nonnegative' if key in NONNEGATIVE_PARAMETERS else 'positive'}.")
-        if key.endswith(('MinThrust_Factor', 'MinThrust_IspFactor')) and value > 1:
+        if key.endswith(('MinThrust_Factor', 'MaxThrust_Factor', 'MinThrust_IspFactor')) and value > 1:
             raise ValueError(f"{label}: must be between 0 and 1.")
         if key == 'FirstStage_MaxAlpha' and value > math.pi / 2:
             raise ValueError("Maximum angle of attack cannot exceed 90 degrees.")
         parameters[key] = value
+    for stage in ('FirstStage', 'SecondStage'):
+        if parameters[f'{stage}_MinThrust_Factor'] > parameters[f'{stage}_MaxThrust_Factor']:
+            raise ValueError(f'{stage}: minimum throttle cannot exceed maximum throttle.')
     enabled = parameters['KickPropellantMass'] > 0.
     required = ('KickDryMass', 'KickVacIsp')
     if enabled and any(parameters[name] <= 0. for name in required):

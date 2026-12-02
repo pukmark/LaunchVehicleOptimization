@@ -99,6 +99,7 @@ class VLType(PythonMsg):
     FirstStage_SL_Thrust: float = field(default = 845.0 * 10**3 * 9) # [N]
     FirstStage_Vac_Thrust: float = field(default = 914.0* 10**3 * 9) # [N]
     FirstStage_MinThrust_Factor: float = field(default = 0.57) # [-]
+    FirstStage_MaxThrust_Factor: float = field(default = 1.0) # [-]
     FirstStage_MinThrust_IspFactor: float = field(default = 0.98) # [-]
     FirstStage_Ae: float = field(default = 43.79) # [m^2]
     
@@ -106,6 +107,7 @@ class VLType(PythonMsg):
     SecondStage_Thrust: float = field(default = 981.0 * 10**3) # [N]
     SecondStage_Vac_Isp: float = field(default = 348.0) # [s]
     SecondStage_MinThrust_Factor: float = field(default = 0.638) # [-]
+    SecondStage_MaxThrust_Factor: float = field(default = 1.0) # [-]
     SecondStage_MinThrust_IspFactor: float = field(default = 0.975) # [-]
 
     # Optional impulsive kick maneuver. A zero propellant mass disables it.
@@ -115,8 +117,8 @@ class VLType(PythonMsg):
     KickFullMass: float = field(default = 0.0)
 
     Payload_Max_acc: float = field(default = 3.75*9.81) # [m/s^2]
-    # Scale used only for the payload optimization variable.  Keep this
-    # separate from scaleX[4], which scales the propagated vehicle mass state.
+    # Payload scale; ascent-phase propagated mass states also use this scale so
+    # small vehicles such as Electron retain useful numerical resolution.
     PayloadMassScale: float = field(default = 100000.0) # [kg]
 
     #Gravity and earth properties
@@ -376,40 +378,37 @@ class VLType(PythonMsg):
         self.__post_init__()
 
     def ElectronDatabase(self):
-        """Apply the fixed Electron ascent and impulsive-kick model in SI units.
-
-        The stage masses, thrust, Isp, and ascent drag area come from the latest
-        Flight 40 fit in ``LaunchVehicleOptimization_training/electron/experiments/
-        electron_flight40_fit.json``. Kick parameters remain engineering
-        assumptions and are not part of that ascent calibration.
-        """
+        """Apply the nominal Electron ascent and impulsive-kick model in SI units."""
         self.Diameter = 1.2
-        self.EmptyFirstStageMass = 1713.4707590979524
+        self.EmptyFirstStageMass = 950.0
         self.EmptySecondStageMass = 240.0
-        self.FirstStagePropellentMass = 8677.249213356095
-        self.SecondStagePropellentMass = 2235.280027545952
+        self.FirstStagePropellentMass = 9676.0
+        self.SecondStagePropellentMass = 2000.0
         self.FairingMass = 44.0
-        self.FirstStage_SL_Isp = 325.70656095647684
-        self.FirstStage_Vac_Isp = 334.3060741170439
-        self.FirstStage_SL_Thrust = 189187.14701546042
-        self.FirstStage_Vac_Thrust = 194182.18745823493
-        self.FirstStage_MinThrust_Factor = 1.0
+        self.FirstStage_SL_Isp = 303.0
+        self.FirstStage_Vac_Isp = 311.0
+        self.FirstStage_SL_Thrust = 224190.36940912917
+        self.FirstStage_Vac_Thrust = 230109.5870832976
+        # Modeling assumption; Rocket Lab does not publish minimum throttle.
+        self.FirstStage_MinThrust_Factor = 0.70
+        self.FirstStage_MaxThrust_Factor = 1.0
         self.FirstStage_MinThrust_IspFactor = 1.0
         self.FirstStage_Ae = (
             self.FirstStage_Vac_Thrust - self.FirstStage_SL_Thrust) / 101325.0
-        self.SecondStage_Thrust = 20157.46294323185
-        self.SecondStage_Vac_Isp = 363.22886400597224
-        self.SecondStage_MinThrust_Factor = 1.0
+        self.SecondStage_Thrust = 25799.685368510898
+        self.SecondStage_Vac_Isp = 343.0
+        # Modeling assumption; Rocket Lab does not publish minimum throttle.
+        self.SecondStage_MinThrust_Factor = 0.70
+        self.SecondStage_MaxThrust_Factor = 1.0
         self.SecondStage_MinThrust_IspFactor = 1.0
         self.KickDryMass = 40.0
         self.KickPropellantMass = 50.0
         self.KickVacIsp = 290.0
         self.FirstStage_CLa = 0.5
-        # Flight-40 effective CdA=0.58 m² divided by Sref.
-        self.FirstStage_Cd0 = 0.58 / (np.pi * (self.Diameter / 2.)**2)
+        self.FirstStage_Cd0 = 0.5
         self.FirstStage_Cda2 = 3.0
         self.FirstStage_MaxAlpha = np.deg2rad(10.0)
-        self.FairingSeparationAltitude = 107770.0
+        self.FairingSeparationAltitude = 126000.0
         self.FirstStage_MaxDynamicPressure = 30000.0
         self.FirstStage_StageSeparationMaxDynamicPressure = 1000.0
         self.FirstStage_MaxQdynAlpha = 5000.0
@@ -417,8 +416,8 @@ class VLType(PythonMsg):
         self.Booster_MaxDynamicPressure = 70000.0
         self.Booster_MaxHeatFlux = 110000.0
         self.Booster_k_empirical = 0.0002
-        self.SecondStage_CoastTimeAfterSep = 0.5
-        self.Payload_Max_acc = 8.0 * 9.80665
+        self.SecondStage_CoastTimeAfterSep = 7.0
+        self.Payload_Max_acc = 5.0 * 9.80665
         self.PayloadMassScale = 2000.0
         self.ParkingOrbit_PerigeeAlt = 180000.0
         self.__post_init__()
@@ -505,7 +504,7 @@ class BoosterLaunchVehicle_2D(VLType):
         self.ApplyLaunchSite(launch_site)
         self.ApplyScenarioDispersionToLV(ScenarioDispersion)
         
-        self.scaleX = [1e5, 1e5, 1e3, 1e3, 1e5]
+        self.scaleX = [1e5, 1e5, 1e3, 1e3, self.PayloadMassScale]
         self.scaleU = [1.0, self.FirstStage_MaxAlpha] 
         self.scaleT = 100.0
 
@@ -596,7 +595,7 @@ class LaunchVehicle_ECI(VLType):
 
         self.N = N
         minimum_thrust = self.SecondStage_MinThrust_Factor
-        self.scaleX = [1e7, 1e7, 1e7, 1e4, 1e4, 1e4, 1e5]
+        self.scaleX = [1e7, 1e7, 1e7, 1e4, 1e4, 1e4, self.PayloadMassScale]
         self.scaleU = [self.SecondStage_Thrust] * 3
         self.scaleT = 100.0
 

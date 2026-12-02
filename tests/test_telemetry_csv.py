@@ -243,8 +243,7 @@ class TelemetryTests(unittest.TestCase):
         first = Figure()
         self.assertTrue(overlay_telemetry(first, 'S1 details', data, 'Stage 1 / booster', 'purple'))
         self.assertEqual([line.get_label() for line in first.axes[1].lines], ['Telemetry · CSV'])
-        for phase, index, primary in (("S2 propulsion", 1, "Stage 2"),
-                                      ("Booster", 4, "Booster")):
+        for phase, index, primary in (("Booster", 4, "Booster"),):
             with self.subTest(phase=phase):
                 figure = Figure()
                 self.assertTrue(overlay_telemetry(figure, phase, data, primary, 'purple', 5, [(6, 8)]))
@@ -259,3 +258,11 @@ class TelemetryTests(unittest.TestCase):
                 np.testing.assert_allclose(derived.get_ydata(), [np.nan, np.nan, 20, 30], equal_nan=True)
                 expected_title = 'Speed acceleration (ECEF, includes gravity)'
                 self.assertEqual(figure.axes[index].get_title(), expected_title)
+        second = Figure()
+        self.assertTrue(overlay_telemetry(second, 'S2 propulsion', data, 'Stage 2', 'purple', 5, [(6, 8)]))
+        second_lines = {line.get_label(): line for line in second.axes[1].lines}
+        self.assertIn('Telemetry · CSV', second_lines)
+        self.assertIn('Telemetry · dv/dt (ECEF)', second_lines)
+        np.testing.assert_allclose(second_lines['Telemetry · dv/dt (ECEF)'].get_ydata(),
+                                   [np.nan, np.nan, 20, 30], equal_nan=True)
+        self.assertEqual(second.axes[1].get_title(), 'Net acceleration (ECI)')

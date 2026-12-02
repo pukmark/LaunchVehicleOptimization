@@ -61,10 +61,10 @@ NUMBERED_CHANNELS = {
 }
 # Axis, channel, title, y unit. Trajectories use a separate x channel.
 PLOTS = {
-    "First stage": [(0, "local_z", "Local trajectory", "Local Z [km]"), (1, "altitude", "Altitude", "Altitude [km]"), (2, "speed", "ECEF speed", "Speed [m/s]"), (3, "mass", "Vehicle mass", "Mass [t]"), (4, "thrust_factor", "Engine & steering", "Thrust factor [−]"), (5, "pressure", "Dynamic pressure", "Pressure [kPa]")],
+    "First stage": [(0, "local_z", "Local trajectory", "Local Z [km]"), (1, "altitude", "Altitude", "Altitude [km]"), (2, "speed", "ECEF speed", "Speed [m/s]"), (3, "mass", "Vehicle mass", "Mass [t]"), (4, "thrust", "Engine & steering", "Thrust [kN]"), (5, "pressure", "Dynamic pressure", "Pressure [kPa]")],
     "S1 details": [(0, "isp", "Specific impulse", "Isp [s]"), (1, "acceleration", "Specific acceleration", "Acceleration [m/s²]"), (2, "alpha", "Angle of attack", "Angle [deg]"), (3, "vx", "ECEF velocity X", "Velocity X [m/s]"), (4, "vz", "ECEF velocity Z", "Velocity Z [m/s]"), (5, "flight_path", "Flight angle to local X axis", "Angle [deg]")],
     "Second stage": [(0, "altitude", "Altitude", "Altitude [km]"), (1, "speed", "ECEF speed", "Speed [m/s]"), (2, "mass", "Vehicle mass", "Mass [t]"), (3, "thrust", "Engine thrust", "Thrust [kN]"), (4, "inclination", "Orbital inclination", "Inclination [deg]"), (5, "apogee", "Osculating orbit", "Altitude [km]"), (5, "perigee", "Osculating orbit", "Altitude [km]")],
-    "S2 propulsion": [(0, "isp", "Specific impulse", "Isp [s]"), (1, "acceleration", "Specific acceleration", "Acceleration [m/s²]"), (2, "thrust_angle", "Thrust / ECI velocity angle", "Angle [deg]"), (3, "thrust_x", "ECI thrust X", "Thrust [kN]"), (4, "thrust_y", "ECI thrust Y", "Thrust [kN]"), (5, "thrust_z", "ECI thrust Z", "Thrust [kN]")],
+    "S2 propulsion": [(0, "isp", "Specific impulse", "Isp [s]"), (1, "acceleration", "Net acceleration (ECI)", "Acceleration [m/s²]"), (2, "thrust_angle", "Thrust / ECI velocity angle", "Angle [deg]"), (3, "thrust_x", "ECI thrust X", "Thrust [kN]"), (4, "thrust_y", "ECI thrust Y", "Thrust [kN]"), (5, "thrust_z", "ECI thrust Z", "Thrust [kN]")],
     "S2 orbit": [(0, "radius", "Geocentric radius", "Radius [km]"), (1, "radial", "Radial velocity", "Velocity [m/s]"), (2, "transverse", "Transverse speed", "Speed [m/s]"), (3, "flight_path", "Flight angle to local horizon", "Angle [deg]"), (4, "eccentricity", "Orbital eccentricity", "Eccentricity [−]"), (5, "energy", "Specific orbital energy", "Energy [MJ/kg]")],
     "Booster": [(0, "local_z", "Return trajectory", "Local Z [km]"), (1, "altitude", "Altitude", "Altitude [km]"), (2, "speed", "ECEF speed", "Speed [m/s]"), (3, "mass", "Booster mass", "Mass [t]"), (5, "pressure", "Dynamic pressure", "Pressure [kPa]")],
 }
@@ -73,7 +73,9 @@ PLOTS = {
 # Keep supplied measurements distinct from estimates derived from altitude/speed.
 for _phase in ("First stage", "Booster"):
     PLOTS[_phase].append((5, "pressure_derived", "Dynamic pressure", "Pressure [kPa]"))
-for _phase, _axis in (("S2 propulsion", 1), ("Booster", 4)):
+PLOTS["S2 propulsion"].append(
+    (1, "acceleration_derived", "Net acceleration (ECI)", "Acceleration [m/s²]"))
+for _phase, _axis in (("Booster", 4),):
     _title = "Speed acceleration (ECEF, includes gravity)"
     PLOTS[_phase].append((_axis, "acceleration_derived", _title, "Acceleration [m/s²]"))
 PLOTS["Booster"].extend([

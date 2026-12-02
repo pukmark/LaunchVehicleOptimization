@@ -330,19 +330,45 @@ def local_velocity_in_ecef(solution, velocity):
                                   site["latitude"], site["longitude"])
 
 
-def stage_two_speed_acceleration(solution, number, speed_frame="Inertial"):
-    """Differentiate simulated speed, whose dynamics already include gravity.
+def first_stage_physical_thrust(solution):
+    """Return actual ambient first-stage thrust at each control node in N."""
+    from Atmosphere_Type import AtmosphereType
 
-    Use the same signed dv/dt as scalar telemetry, not the magnitude of the
-    acceleration vector. Differentiate each burn separately to avoid crossing
-    the fairing-separation boundary. Convert velocity before differentiation.
-    """
-    time = np.asarray(solution[f"t{number}_vec"]).ravel()
+    model = VLType()
+    model.ApplyVehicleConfiguration(solution.get("configuration", 1))
+    model.ApplyScenarioDispersionToLV(
+        DispesrionFactorsType(**solution.get("dispersion", {})))
+    altitude = np.asarray(solution["alt1_sol"], dtype=float).ravel()[:-1]
+    pressure = np.asarray(AtmosphereType.p_fun(altitude), dtype=float).ravel()
+    sea_level_pressure = float(AtmosphereType.p_fun(0.0))
+    ambient_full_thrust = (model.FirstStage_Vac_Thrust
+                           - (model.FirstStage_Vac_Thrust - model.FirstStage_SL_Thrust)
+                           * pressure / sea_level_pressure)
+    return np.asarray(solution["u1"])[0] * ambient_full_thrust
+
+
+def velocity_derivative_magnitude(time, velocity):
+    """Backward-difference an ECI velocity vector and return ||dv/dt||."""
+    time = np.asarray(time).ravel()
+    velocity = np.asarray(velocity)
+    acceleration = np.full(time.shape, np.nan)
+    dt = np.diff(time)
+    valid = (np.isfinite(dt) & (dt > 0)
+             & np.all(np.isfinite(velocity[:, :-1]), axis=0)
+             & np.all(np.isfinite(velocity[:, 1:]), axis=0))
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        derivative = np.divide(np.diff(velocity, axis=1), dt[None, :],
+                               out=np.full_like(velocity[:, 1:], np.nan),
+                               where=valid[None, :])
+    acceleration[1:] = np.linalg.norm(derivative, axis=0)
+    acceleration[~np.isfinite(acceleration)] = np.nan
+    return acceleration
+
+
+def stage_two_net_acceleration(solution, number):
+    """Compute the ECI net kinematic acceleration magnitude for one phase."""
     state = np.asarray(solution[f"x{number}"])
-    velocity = state[3:6]
-    if speed_frame == "ECEF":
-        velocity = eci_to_ecef_velocity(state[:3], velocity, time)
-    return numerical_acceleration(time, np.linalg.norm(velocity, axis=0))
+    return velocity_derivative_magnitude(solution[f"t{number}_vec"], state[3:6])
 
 
 def draw_phase(figure, phase, solution, target, *, color="tab:blue", case_label="Case", append=False, speed_frame="Inertial"):
@@ -371,7 +397,8 @@ def draw_phase(figure, phase, solution, target, *, color="tab:blue", case_label=
             velocity = local_velocity_in_ecef(s, np.vstack((x[2], np.zeros_like(x[2]), x[3])))
         line(2, t, np.linalg.norm(velocity, axis=0), "ECEF speed" if speed_frame == "ECEF" else "Local velocity", "Speed [m/s]")
         line(3, t, x[4] / 1000, "Vehicle mass", "Mass [t]")
-        line(4, t[:-1], s["u1"][0], "Engine & steering", "Thrust factor [−]", label="Thrust factor")
+        line(4, t[:-1], first_stage_physical_thrust(s) / 1000., "Engine & steering",
+             "Thrust [kN]", label="Physical thrust")
         steering = figure.axes[6] if append else axes[4].twinx()
         steering.plot(t[:-1], np.rad2deg(s["u1"][1]), "--", color=color,
                       label=f"{case_label} · AoA")
@@ -396,10 +423,8 @@ def draw_phase(figure, phase, solution, target, *, color="tab:blue", case_label=
         for number in (2, 3):
             t, x, u = np.asarray(s[f"t{number}_vec"]).ravel(), s[f"x{number}"], s[f"u{number}"]
             line(0, t[:-1], s[f"Isp{number}_sol"], "Specific impulse", "Isp [s]")
-            frame = "ECEF" if speed_frame == "ECEF" else "ECI"
-            acceleration = stage_two_speed_acceleration(s, number, speed_frame)
-            line(1, t, acceleration, f"Speed acceleration ({frame}, includes gravity)",
-                 "Acceleration [m/s²]", label=f"dv/dt ({frame}, incl. gravity)")
+            line(1, t, stage_two_net_acceleration(s, number), "Net acceleration (ECI)",
+                 "Acceleration [m/s²]", label="||dv/dt||")
             line(2, t[:-1], thrust_velocity_angle(x, u), "Thrust / ECI velocity angle", "Angle [deg]")
             for index, component in enumerate(("X", "Y", "Z")):
                 line(3 + index, t[:-1], u[index] / 1000, f"ECI thrust {component}", "Thrust [kN]")
@@ -476,7 +501,7 @@ def draw_phase(figure, phase, solution, target, *, color="tab:blue", case_label=
                           orbit['flight_path'], orbit['eccentricity'], orbit['energy'] / 1e6)
             else:
                 thrust = burn['thrust']
-                values = (np.full(len(t), burn['isp']), np.gradient(speeds, t),
+                values = (np.full(len(t), burn['isp']), velocity_derivative_magnitude(t, x[3:6]),
                           thrust_velocity_angle(np.column_stack((x, x[:, -1])), thrust),
                           thrust[0] / 1000, thrust[1] / 1000, thrust[2] / 1000)
             for ax, value in zip(axes, values):

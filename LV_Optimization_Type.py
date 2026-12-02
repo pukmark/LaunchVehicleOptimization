@@ -730,7 +730,8 @@ class LV_Optimization(VLType):
                             x1[:,k+1] == booster_step(x1[:,k], u1[:,k], dt1),
                             self.booster.scaleX, local_units, local_components)
             # set the thrust constraints
-            diagnostics.add(phase1, f'Thrust factor upper bound k={k}', u1[0,k] <= 1.0)
+            diagnostics.add(phase1, f'Thrust factor upper bound k={k}',
+                            u1[0,k] <= self.booster.FirstStage_MaxThrust_Factor)
             diagnostics.add(phase1, f'Thrust factor lower bound k={k}', u1[0,k] >= self.booster.FirstStage_MinThrust_Factor)
             diagnostics.add(phase1, f'Absolute angle of attack k={k}', u1[1,k]**2 <= 1.0,
                             scale=np.rad2deg(self.booster.FirstStage_MaxAlpha), unit='deg', squared=True)
@@ -787,7 +788,8 @@ class LV_Optimization(VLType):
                             x2[:,k+1] == eci_step(x2[:,k], u2[:,k], dt2),
                             self.eci.scaleX, eci_units, eci_components)
             # set the thrust constraints
-            diagnostics.add(phase2, f'Thrust norm upper bound k={k}', ca.norm_2(u2[:,k]) <= 1.0)
+            diagnostics.add(phase2, f'Thrust norm upper bound k={k}',
+                            ca.norm_2(u2[:,k]) <= self.eci.SecondStage_MaxThrust_Factor)
             diagnostics.add(phase2, f'Thrust norm lower bound k={k}', ca.norm_2(u2[:,k]) >= self.eci.SecondStage_MinThrust_Factor)
 
         # set the final state constraints
@@ -810,7 +812,8 @@ class LV_Optimization(VLType):
                             x3[:,k+1] == eci_step(x3[:,k], u3[:,k], dt3),
                             self.eci.scaleX, eci_units, eci_components)
             # set the thrust constraints
-            diagnostics.add(phase3, f'Thrust norm upper bound k={k}', ca.norm_2(u3[:,k]) <= 1.0)
+            diagnostics.add(phase3, f'Thrust norm upper bound k={k}',
+                            ca.norm_2(u3[:,k]) <= self.eci.SecondStage_MaxThrust_Factor)
             diagnostics.add(phase3, f'Thrust norm lower bound k={k}', ca.norm_2(u3[:,k]) >= self.eci.SecondStage_MinThrust_Factor)
             diagnostics.add(phase3, f'Payload acceleration k={k}',
                             second_stage_acceleration(x3[:,k], u3[:,k])/payload_acc_limit <= 1.0,
@@ -1024,7 +1027,7 @@ class LV_Optimization(VLType):
                 "linear_solver": linear_solver,
                 "mu_strategy": "adaptive",  # "adaptive" or "adaptive" Strategy for updating the barrier parameter
                 "tol": 1e-6,  # Convergence tolerance
-                "max_iter": 400,  # Max iterations
+                "max_iter": 1000,  # Max iterations
                 "print_level": ipopt_print_freq,  # Verbosity level
                 'print_frequency_iter': 1,  # print_frequency_iter
                 # "alpha_for_y": "min",  # Fraction-to-boundary rule parameter
@@ -1129,7 +1132,8 @@ class LV_Optimization(VLType):
                     u1_guess[1,k] = 0
 
 
-                max_u0 = self.booster.Payload_Max_acc*xk[4]/self.booster.FirstStage_Vac_Thrust
+                max_u0 = min(self.booster.FirstStage_MaxThrust_Factor,
+                             self.booster.Payload_Max_acc*xk[4]/self.booster.FirstStage_Vac_Thrust)
                 u1_guess[0,k] = np.clip(u1_guess[0,k], self.booster.FirstStage_MinThrust_Factor, max_u0)
                 
                 x1_guess[:,k+1] = self.booster.dynamics_kp1(x1_guess[:,k], u1_guess[:,k], dt1_guess).full().flatten()
@@ -1195,7 +1199,8 @@ class LV_Optimization(VLType):
         while iter < 20:
             for k in range(self.eci.N[0]):
                 xk = self.eci.unscale_x(x2_guess[:,k])
-                u2_guess[0:3,k] = (x2_guess[3:6,k] / ca.norm_2(x2_guess[3:6,k])).full().flatten()
+                u2_guess[0:3,k] = (self.eci.SecondStage_MaxThrust_Factor
+                                    * x2_guess[3:6,k] / ca.norm_2(x2_guess[3:6,k])).full().flatten()
                 x2_guess[:,k+1] = self.eci.dynamics_kp1(x2_guess[:,k], u2_guess[:,k], dt2_guess).full().flatten()
             xN = self.eci.unscale_x(x2_guess[:,self.eci.N[0]])
             alt = self.eci.eci_to_alt(xN)
@@ -1239,7 +1244,8 @@ class LV_Optimization(VLType):
                              + h * np.dot(h, direction) * (1 - np.cos(alpha3)))
                 acc = self.eci.SecondStage_Thrust / xk[6]
                 throttle = np.clip(self.eci.Payload_Max_acc/acc,
-                                   self.eci.SecondStage_MinThrust_Factor, 1.)
+                                   self.eci.SecondStage_MinThrust_Factor,
+                                   self.eci.SecondStage_MaxThrust_Factor)
                 return direction * throttle
 
             try:
