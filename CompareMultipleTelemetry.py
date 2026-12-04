@@ -27,7 +27,7 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import numpy as np
 
-from IntegratedResults import integrated_telemetry_curves
+from IntegratedResults import integrated_telemetry_curves, launch_azimuth_degrees
 from LaunchSites import launch_site_inputs
 from LV_Optimization_Type import LV_Optimization
 from LV_Type_scaled import DispesrionFactorsType
@@ -165,9 +165,9 @@ def plot_comparisons(comparisons):
             mass = solution['payload_mass'] if solution is not None else mission.payload_kg
             title += f'\nPayload: {mass:,.0f} kg' if mass is not None else '\nPayload: unverified'
         axes[0, column].set_title(title, fontsize=11)
-        azimuth = float(np.asarray((solution or {}).get('LaunchAz', np.nan)).item())
+        azimuth = launch_azimuth_degrees(solution or {})
         delta_v = float(np.asarray((solution or {}).get('final_burn_delta_v', np.nan)).item())
-        azimuth_text = f'{np.rad2deg(azimuth):.2f}°' if np.isfinite(azimuth) else 'unavailable'
+        azimuth_text = f'{azimuth:.2f}°' if np.isfinite(azimuth) else 'unavailable'
         if (solution or {}).get('direct_injection', mission.target_orbit().get('direct_injection', False)):
             delta_v_text = 'N/A (single burn)'
         else:

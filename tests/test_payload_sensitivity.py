@@ -16,10 +16,21 @@ from LV_Type_scaled import DispesrionFactorsType, VLType
 from OptimizationGUI import ComparisonCase, OptimizationApp, nominal_request
 from PayloadSensitivity import (compute_sensitivities, compute_sampled_sensitivities, default_steps,
                                 draw_sensitivities, validate_steps, worker,
-                                LAUNCH_PARAMETERS, parameter_values)
+                                LAUNCH_PARAMETERS, parameter_values, sensitivity_request)
+from PayloadSensitivity import _solve_nominal
+from DispersionFit import _solve_candidate
 
 
 class PayloadSensitivityTests(unittest.TestCase):
+    def test_nominal_solver_enables_derivatives_while_sampled_solver_skips_them(self):
+        request = sensitivity_request(self.request())
+        request['recovery'] = 'EXP'
+        with patch('LV_Optimization_Type.LV_Optimization') as constructor:
+            _solve_nominal(request)
+            self.assertTrue(constructor.return_value.SolveOptimiztion.call_args.kwargs['compute_sensitivities'])
+            _solve_candidate(request)
+            self.assertFalse(constructor.return_value.SolveOptimiztion.call_args.kwargs['compute_sensitivities'])
+
     def request(self):
         return nominal_request(asdict(DispesrionFactorsType()), orbit_values={
             'apogee': '500', 'perigee': '300', 'inclination': '70'}, payload_mass=9000,
@@ -56,6 +67,35 @@ class PayloadSensitivityTests(unittest.TestCase):
         self.assertEqual([guess['payload_mass'] for _, guess in calls[1:]], [10500] * 4)
         self.assertEqual(checkpoints[0]['rows'], [])
         json.dumps(report, allow_nan=False)
+
+    def test_every_sample_uses_an_isolated_copy_of_the_nominal_trajectory(self):
+        nominal = {'success': True, 'payload_mass': 10000.,
+                   'x3': np.arange(14., dtype=float).reshape(7, 2),
+                   'controls': {'throttle': np.array([.8, .9])}}
+        expected = deepcopy(nominal)
+        guesses = []
+
+        def solve(candidate, init_guess=None):
+            if not guesses:
+                guesses.append(init_guess)
+                return nominal
+            guesses.append(deepcopy(init_guess))
+            # A solver may modify its guess and return a different trajectory.
+            init_guess['x3'][:] = -1
+            init_guess['controls']['throttle'][:] = 0
+            return {'success': True, 'payload_mass': 9000. + len(guesses),
+                    'x3': np.full((7, 2), len(guesses))}
+
+        report = compute_sampled_sensitivities(
+            self.request(), {'FirstStageIsp': .01, 'SecondStageIsp': .01}, solve=solve,
+            initial_solution={'success': True, 'payload_mass': 12345.})
+        self.assertEqual(report['termination'], 'Complete')
+        self.assertEqual(len(guesses), 5)
+        self.assertIsNone(guesses[0])
+        for guess in guesses[1:] + [nominal]:
+            self.assertEqual(guess['payload_mass'], expected['payload_mass'])
+            np.testing.assert_array_equal(guess['x3'], expected['x3'])
+            np.testing.assert_array_equal(guess['controls']['throttle'], expected['controls']['throttle'])
 
     def test_defaults_use_physical_masses_instead_of_zero_dispersion_values(self):
         request = self.request()
@@ -136,7 +176,7 @@ class PayloadSensitivityTests(unittest.TestCase):
         for row in report['rows']:
             self.assertAlmostEqual(row['derivative'], coefficients[row['recovery']])
         for strategy, guess in calls[::3]:
-            self.assertEqual(guess, {'tag': 'initial'} if strategy == request['recovery'] else None)
+            self.assertIsNone(guess)
         self.assertEqual([r['evaluations'] for r in checkpoints], sorted(r['evaluations'] for r in checkpoints))
         json.dumps(report, allow_nan=False)
         figure = Figure()
@@ -291,8 +331,10 @@ class PayloadSensitivityTests(unittest.TestCase):
             app.log_stream.close()
             app.process = None
             app.cases[0].sensitivity_recoveries = [request['recovery']]
-            with patch('OptimizationGUI.subprocess.Popen', return_value=Mock()):
+            with patch('OptimizationGUI.subprocess.Popen', return_value=Mock()), \
+                    patch('tkinter.messagebox.askyesno') as confirm:
                 app.run_sensitivities()
+            confirm.assert_not_called()
             sensitivity = json.loads((app.run_dir / 'sensitivity_inputs.json').read_text())
             self.assertEqual(sensitivity['method'], 'sensitivity')
             self.assertEqual(app.sensitivity_total, 0)
@@ -304,6 +346,112 @@ class PayloadSensitivityTests(unittest.TestCase):
             self.assertIn('PayloadSensitivity.py', popen.call_args.args[0][1])
             self.assertEqual(app.notebook.select.call_count, 2)
             app.log_stream.close()
+
+    def test_gui_declining_nominal_run_starts_no_work(self):
+        request = sensitivity_request(self.request())
+        valid = dict(success=True, sensitivity_derivatives={})
+        changed = dict(request, recovery='RTLS')
+        for previous, result in ((None, None), (request, dict(success=False)),
+                                 (request, dict(success=True)), (changed, valid)):
+            with self.subTest(previous=previous, result=result):
+                app = OptimizationApp.__new__(OptimizationApp)
+                app.process, app.selected_case, app.root = None, 0, Mock()
+                app.cases = [ComparisonCase('Case 1', 'blue', request=previous, result=result,
+                                            sensitivity_settings={'SecondStageIsp': .01})]
+                app.sensitivity_form_request = Mock(return_value=request)
+                app._new_job_directory = Mock()
+                with patch('tkinter.messagebox.askyesno', return_value=False) as confirm, \
+                        patch('OptimizationGUI.subprocess.Popen') as popen:
+                    app.run_sensitivities()
+                confirm.assert_called_once()
+                app._new_job_directory.assert_not_called()
+                popen.assert_not_called()
+                self.assertIs(app.cases[0].result, result)
+
+    def test_analytic_recoveries_run_their_own_nominal_after_permission(self):
+        request = sensitivity_request(self.request())
+        calls = []
+
+        def solve(candidate, init_guess=None):
+            calls.append((deepcopy(candidate), init_guess))
+            value = {'ASDS': 100., 'RTLS': 200.}[candidate['recovery']]
+            return dict(success=True, payload_mass=10000., sensitivity_derivatives=dict(
+                names=['FirstStageIsp'], outputs={'payload_kg': [value]}))
+
+        report = compute_sensitivities(request, {'FirstStageIsp': .01},
+                                       recoveries=['ASDS', 'RTLS'], run_nominal=True, solve=solve)
+        self.assertEqual([candidate['recovery'] for candidate, _ in calls], ['ASDS', 'RTLS'])
+        self.assertTrue(all(guess is None for _, guess in calls))
+        self.assertEqual((report['evaluations'], report['total']), (2, 2))
+        self.assertEqual([row['derivative'] for row in report['rows']], [100., 200.])
+        self.assertEqual([row['recovery'] for row in report['rows']], ['ASDS', 'RTLS'])
+        self.assertEqual(report['termination'], 'Complete')
+
+    def test_gui_declining_recovery_change_starts_no_work(self):
+        request = sensitivity_request(self.request())
+        app = OptimizationApp.__new__(OptimizationApp)
+        app.process, app.selected_case, app.root = None, 0, Mock()
+        app.cases = [ComparisonCase('Case 1', 'blue', request=request,
+                                    result=dict(success=True, sensitivity_derivatives={}),
+                                    sensitivity_settings={'SecondStageIsp': .01},
+                                    sensitivity_recoveries=['ASDS', 'RTLS'])]
+        app.sensitivity_form_request = Mock(return_value=request)
+        app._new_job_directory = Mock()
+        with patch('tkinter.messagebox.askyesno', return_value=False) as confirm, \
+                patch('tkinter.messagebox.showerror') as error:
+            app.run_sensitivities()
+        confirm.assert_called_once()
+        error.assert_not_called()
+        app._new_job_directory.assert_not_called()
+
+    def test_gui_approved_nominal_run_is_submitted_with_sensitivities(self):
+        app = OptimizationApp.__new__(OptimizationApp)
+        app.process, app.selected_case = None, 0
+        result = dict(success=True, payload_mass=9000.)
+        app.cases = [ComparisonCase('Case 1', 'blue', request=self.request(), result=result,
+                                    sensitivity_settings={'SecondStageIsp': .01},
+                                    sensitivity_recoveries=['ASDS', 'RTLS'])]
+        app.sensitivity_form_request = Mock(return_value=self.request())
+        app.capture_inputs = Mock(return_value={})
+        app.log, app.notebook, app.root = Mock(), Mock(), Mock()
+        app.tabs = {'Sensitivity': 'sensitivity-tab'}
+        app.append_log, app.set_running, app.poll = Mock(), Mock(), Mock()
+        with tempfile.TemporaryDirectory() as directory:
+            app._new_job_directory = Mock(return_value=Path(directory))
+            with patch('tkinter.messagebox.askyesno', return_value=True) as confirm, \
+                    patch('OptimizationGUI.subprocess.Popen', return_value=Mock()):
+                app.run_sensitivities()
+            confirm.assert_called_once()
+            settings = json.loads((app.run_dir / 'sensitivity_inputs.json').read_text())
+            self.assertTrue(settings['run_nominal'])
+            self.assertEqual(settings['base_request']['payload_mass_predefined'], -1)
+            self.assertEqual(settings['recoveries'], ['ASDS', 'RTLS'])
+            self.assertEqual(app.sensitivity_total, 2)
+            self.assertIs(app.cases[0].result, result)
+            app.log_stream.close()
+
+    def test_worker_runs_approved_nominal_before_calculating_sensitivities(self):
+        for success in (True, False):
+            with self.subTest(success=success), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory)
+                request = sensitivity_request(self.request())
+                (path / 'sensitivity_inputs.json').write_text(json.dumps(dict(
+                    base_request=request, steps={'FirstStageIsp': .01},
+                    method='sensitivity', run_nominal=True)))
+                nominal = dict(success=success, payload_mass=10000., return_status='infeasible',
+                               sensitivity_derivatives=dict(names=['FirstStageIsp'],
+                                                            outputs={'payload_kg': [100.]}))
+                with patch('PayloadSensitivity._solve_candidate', return_value=nominal) as solve:
+                    worker(path)
+                solve.assert_called_once_with(request, init_guess=None, compute_sensitivities=True)
+                report = json.loads((path / 'sensitivity_report.json').read_text())
+                self.assertEqual((report['evaluations'], report['total']), (1, 1))
+                if success:
+                    self.assertEqual(report['rows'][0]['derivative'], 100.)
+                    self.assertEqual(report['termination'], 'Complete')
+                else:
+                    self.assertEqual(report['rows'], [])
+                    self.assertIn('Baseline failed', report['termination'])
 
 
 if __name__ == '__main__':

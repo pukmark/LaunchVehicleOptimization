@@ -65,8 +65,9 @@ class LaunchSiteTests(unittest.TestCase):
             def __init__(self, opti):
                 self.opti = opti
                 x = opti.debug.value(opti.x, opti.initial())
-                evaluate = ca.Function('check_site', [opti.x], [opti.g, ca.jacobian(opti.g, opti.x)])
-                for matrix in evaluate(x):
+                evaluate = ca.Function('check_site', [opti.x, opti.p], [opti.g, ca.jacobian(opti.g, opti.x)])
+                parameters = opti.debug.value(opti.p, opti.initial())
+                for matrix in evaluate(x, parameters):
                     test.assertTrue(np.isfinite(np.asarray(matrix)).all())
 
             def value(self, expression):

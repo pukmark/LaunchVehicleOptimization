@@ -186,10 +186,35 @@ class TelemetryData:
 
 def load_telemetry_csv(path):
     path = Path(path)
-    frame = pd.read_csv(path, sep=None, engine="python", encoding="utf-8-sig")
+    # Skip metadata before delimiter detection: pandas' Python parser can
+    # otherwise try to sniff a blank line after the commented preamble.
+    with path.open(encoding="utf-8-sig") as stream:
+        while True:
+            position = stream.tell()
+            line = stream.readline()
+            if not line:
+                raise ValueError("Telemetry CSV is empty.")
+            if line.strip() and not line.lstrip().startswith("#"):
+                stream.seek(position)
+                break
+        frame = pd.read_csv(stream, sep=None, engine="python", comment="#")
     frame.columns = [str(c).strip().lower() for c in frame.columns]
     if frame.empty or frame.columns.duplicated().any():
         raise ValueError("Telemetry CSV is empty or has duplicate column names.")
+    if "time_since_launch_s" in frame:
+        # Comparison exports contain simulation and measured channels. Restore
+        # only the measured groups on the exported (already shifted) time axis.
+        columns = {"time_s": frame["time_since_launch_s"]}
+        for group in PREFIXES:
+            prefix = f"telemetry.{group}."
+            for name in frame:
+                if name.startswith(prefix):
+                    key = name.removeprefix(prefix)
+                    columns[("" if group == "primary" else group + "_") + key] = frame[name]
+        frame = pd.DataFrame(columns)
+    if {"veh", "met", "alt", "spd"}.issubset(frame.columns):
+        raise ValueError("Raw flight log requires conversion: select a vehicle and map its time, "
+                         "altitude and speed to unit-labelled telemetry columns before loading.")
 
     def numeric(name):
         if name not in frame:

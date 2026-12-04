@@ -335,7 +335,7 @@ class VLType(PythonMsg):
         self.SecondStagePropellentMass = 92670.0 # [kg]
         self.FairingMass = 1900.0 # [kg]
         self.FirstStage_SL_Isp = 266.0 # [s]
-        self.FirstStage_Vac_Isp = 280.5 # [s]
+        self.FirstStage_Vac_Isp = 287.7 # [s]
         self.FirstStage_SL_Thrust = 7015389.0 # [N]
         self.FirstStage_Vac_Thrust = 7577892.0 # [N]
         self.FirstStage_MinThrust_Factor = 0.57
@@ -661,6 +661,7 @@ class LaunchVehicle_ECI(VLType):
 
 @dataclass
 class BoosterReturn_2D(VLType):
+    VELOCITY_EPSILON_MPS = 0.1
     def __init__(self,  atmosphere: Atm_Type.AtmosphereType, 
                         LV_Configuration: int, 
                         ScenarioDispersion: DispesrionFactorsType, 
@@ -707,7 +708,7 @@ class BoosterReturn_2D(VLType):
         g_angle = ca.asin(x / (self.R0 + z))
         # Smooth the speed norm and add epsilon to keep retrograde thrust
         # and its derivatives finite at rest, including during landing.
-        velocity_epsilon = 1e-1  # m/s
+        velocity_epsilon = self.VELOCITY_EPSILON_MPS
         speed = ca.sqrt(vx**2 + vz**2 + velocity_epsilon**2)
         thrust_speed = speed + velocity_epsilon
         drag_coefficient = 0.5 * rho * self.Sref * self.Booster_Cd0 * return_p[0]

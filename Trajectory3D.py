@@ -286,6 +286,7 @@ def draw_trajectory_3d(figure, cases):
         view = (figure.axes[0].elev, figure.axes[0].azim)
     figure.clear()
     grid = figure.add_gridspec(3, 4, width_ratios=(1, 1, .95, 1.25))
+    results_grid = grid[:, 3].subgridspec(max(3, len(cases)), 1)
     axis = figure.add_subplot(grid[:, :2], projection='3d')
     projections = [figure.add_subplot(grid[row, 2]) for row in range(3)]
     if view:
@@ -344,7 +345,7 @@ def draw_trajectory_3d(figure, cases):
                          label=f'{label} · Final burn')
             for projection, (horizontal, vertical) in zip(projections, ((0, 1), (1, 2), (0, 2))):
                 projection.scatter(burn[horizontal], burn[vertical], color=color, marker='*', s=35)
-        results = figure.add_subplot(grid[index, 3])
+        results = figure.add_subplot(results_grid[index, 0])
         results.set_axis_off()
         text = case_results_text(solution, label, parking, final)
         height_points = results.get_position().height * figure.get_figheight() * 72

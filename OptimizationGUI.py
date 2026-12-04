@@ -36,7 +36,7 @@ from LV_Type_scaled import DispesrionFactorsType, VLType
 from TelemetryFrames import local_to_ecef_velocity, eci_to_ecef_velocity
 from Trajectory3D import (draw_trajectory_3d, maneuver_summary_text, second_burn_history,
                           annotate_second_burn)
-from IntegratedResults import draw_integrated_results
+from IntegratedResults import draw_integrated_results, second_stage_propellant_remaining, launch_azimuth_degrees
 from PaperResults import draw_paper_results, paper_comparison_costs
 from BoosterResults import draw_booster_altitude_results
 from PlotLegends import set_vehicle_legend
@@ -46,6 +46,7 @@ from TelemetryCSV import (load_telemetry_csv, overlay_telemetry, phase_group,
 
 
 PROJECT_DIR = Path(__file__).resolve().parent
+DEFAULT_CASE_COLORS = ("#0072B2", "#D55E00", "#009E73", "#E69F00")
 RECOVERY = {"EXP — Expendable": "EXP", "ASDS — Drone ship": "ASDS",
             "RTLS — Return to launch site": "RTLS"}
 VEHICLES = BUILTIN_VEHICLES
@@ -260,28 +261,9 @@ def worker(directory):
         pickle.dump(result, stream)
 
 
-def second_stage_propellant_remaining(solution, request=None):
-    """Estimated propellant after the modeled final burn and payload separation.
-
-    x3's final mass includes dry stage, payload, and remaining propellant before
-    the reserved final orbit-adjustment burn. Separation itself consumes no fuel
-    in this model. Use computed metadata, never the currently edited form.
-    """
-    if "propellant_mass_for_final_dv" not in solution:
-        return None
-    request = request or {}
-    model = VLType()
-    configuration = solution.get("configuration", request.get("configuration", 1))
-    model.ApplyVehicleConfiguration(configuration)
-    dispersion = solution.get("dispersion", request.get("dispersion", {}))
-    model.ApplyScenarioDispersionToLV(DispesrionFactorsType(**dispersion))
-    remaining = (float(np.asarray(solution["x3"])[6, -1])
-                 - float(solution["payload_mass"]) - model.SecondStage_EmptyMass
-                 - float(solution["propellant_mass_for_final_dv"]))
-    if not np.isfinite(remaining):
-        return None
-    # Avoid displaying negative zero from solver tolerances at 0.1 kg precision.
-    return 0.0 if abs(remaining) < 0.05 else remaining
+def launch_azimuth_text(solution):
+    azimuth = launch_azimuth_degrees(solution)
+    return f"{azimuth:.2f}°" if np.isfinite(azimuth) else "unavailable"
 
 
 def remaining_propellant_text(case):
@@ -522,7 +504,7 @@ class OptimizationApp:
         self.poll_id = None
         self.kill_id = None
         self.cases = [ComparisonCase(f"Case {i + 1}", color) for i, color in
-                      enumerate(("#0072B2", "#D55E00", "#009E73"))]
+                      enumerate(DEFAULT_CASE_COLORS)]
         self.selected_case = 0
         self.vehicles = vehicle_catalog()
         self.running_case = None
@@ -610,7 +592,7 @@ class OptimizationApp:
             self.case_status.append(status)
             self.color_buttons.append(color_button)
         telemetry_panel = ttk.Frame(case_panel)
-        telemetry_panel.grid(row=3, column=0, columnspan=5, sticky="ew", pady=(6, 0))
+        telemetry_panel.grid(row=len(self.cases), column=0, columnspan=5, sticky="ew", pady=(6, 0))
         load_csv = ttk.Button(telemetry_panel, text="Load telemetry CSV…", command=self.load_telemetry)
         load_csv.grid(row=0, column=0, sticky="w")
         self.controls.append((load_csv, "normal"))
@@ -627,7 +609,7 @@ class OptimizationApp:
                                       state="disabled")
         self.sync_button.grid(row=0, column=4, padx=(8, 0))
         options = ttk.Frame(case_panel)
-        options.grid(row=4, column=0, columnspan=5, sticky="ew", pady=4)
+        options.grid(row=len(self.cases) + 1, column=0, columnspan=5, sticky="ew", pady=4)
         ttk.Label(options, text="Column routing:").pack(side="left")
         self.telemetry_primary = tk.StringVar(value="Stage 1 / booster")
         primary = ttk.Combobox(options, textvariable=self.telemetry_primary, state="readonly", width=17,
@@ -647,7 +629,7 @@ class OptimizationApp:
         ttk.Label(options, text="Velocity comparison: ECEF").pack(side="left", padx=(10, 4))
         self.telemetry_info = tk.StringVar(value="No telemetry CSV loaded. Positive time shift moves telemetry later.")
         ttk.Label(case_panel, textvariable=self.telemetry_info, wraplength=850).grid(
-            row=5, column=0, columnspan=5, sticky="w", padx=4)
+            row=len(self.cases) + 2, column=0, columnspan=5, sticky="w", padx=4)
         self.notebook = ttk.Notebook(left)
         self.notebook.grid(row=3, column=0, sticky="nsew")
         for phase in RESULT_TABS:
@@ -861,7 +843,12 @@ class OptimizationApp:
         self.run_button = ttk.Button(footer, text="Run Case 1", style="Run.TButton", command=self.run)
         self.run_button.grid(row=4, column=1, sticky="e")
         self.fit_button = ttk.Button(footer, text="Fit model to telemetry…", command=self.open_fit_dialog, state="disabled")
-        self.fit_button.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        self.builtin_guess_button = ttk.Button(
+            footer, text="Run with built-in initial guess",
+            command=lambda: self.run(use_builtin_guess=True))
+        self.builtin_guess_button.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        self.controls.append((self.builtin_guess_button, "normal"))
+        self.fit_button.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(6, 0))
         self.restore_state()
         self.update_case_labels()
         self.restoring_state = False
@@ -1038,7 +1025,7 @@ class OptimizationApp:
             # Populate the editor before selecting another case, preserving drafts.
             self.load_case_form(0)
             index = state.get("selected_case", 0)
-            self.select_case(index if type(index) is int and 0 <= index < 3 else 0)
+            self.select_case(index if type(index) is int and 0 <= index < len(self.cases) else 0)
             telemetry = state.get("telemetry", {})
             self.telemetry = None
             self.telemetry_color = telemetry.get("color", "#CC79A7")
@@ -1102,7 +1089,7 @@ class OptimizationApp:
             self.vehicles = vehicle_catalog()
             self.vehicle_combo.configure(values=list(self.vehicles))
             self.cases = [ComparisonCase(f"Case {i + 1}", color) for i, color in
-                          enumerate(("#0072B2", "#D55E00", "#009E73"))]
+                          enumerate(DEFAULT_CASE_COLORS)]
             self.load_case_form(0)
             for index, case in enumerate(self.cases):
                 self.case_visible[index].set(True)
@@ -1268,6 +1255,7 @@ class OptimizationApp:
                 if case.edited:
                     text += " · edited inputs; showing previous result"
                 text += (f" · Payload: {float(case.result['payload_mass']):,.1f} kg"
+                         f" · Launch azimuth: {launch_azimuth_text(case.result)}"
                          f" · S2 propellant left (est.): {remaining_propellant_text(case)}")
             self.case_status[index].set(text)
         case = self.cases[self.selected_case]
@@ -1462,6 +1450,7 @@ class OptimizationApp:
                              f"{(orbit['perigee'] - 6378137) / 1000:g} km · "
                              f"{np.rad2deg(orbit['i']):g}° · Payload: {float(case.result['payload_mass']):,.1f} kg "
                              f"({'fixed' if case.request.get('payload_mass_predefined', -1) > 0 else 'maximized'}) · "
+                             f"Launch azimuth: {launch_azimuth_text(case.result)} · "
                              f"S2 propellant left (est.): {remaining_propellant_text(case)} · "
                              f"{maneuver_summary_text(case.result, orbit)}")
         self.summary.set("\n".join(summaries) if summaries else
@@ -1642,7 +1631,7 @@ class OptimizationApp:
             workspace.cleanup()
             self._worker_workspace = None
 
-    def run(self):
+    def run(self, *, use_builtin_guess=False):
         from tkinter import messagebox
         if self.process is not None:
             return
@@ -1660,7 +1649,8 @@ class OptimizationApp:
             case = self.cases[self.selected_case]
             self.run_dir = self._new_job_directory(f'case{self.selected_case + 1}_')
             (self.run_dir / "inputs.json").write_text(json.dumps(request, indent=2))
-            if warm_start_compatible(request, case.request, case.result):
+            use_warm_start = not use_builtin_guess and warm_start_compatible(request, case.request, case.result)
+            if use_warm_start:
                 with (self.run_dir / 'initial_solution.pickle').open('wb') as stream:
                     pickle.dump(case.result, stream)
                 (self.run_dir / 'initial_request.json').write_text(json.dumps(case.request, indent=2))
@@ -1693,7 +1683,8 @@ class OptimizationApp:
         self.log.configure(state="normal")
         self.log.delete("1.0", "end")
         self.log.configure(state="disabled")
-        self.append_log(f"{case.name} · Optimization started.\n")
+        guess = "previous successful trajectory" if use_warm_start else "built-in initial guess"
+        self.append_log(f"{case.name} · Optimization started using {guess}.\n")
         self.refresh_comparison()
         self.set_running(True)
         self.poll()
@@ -1997,17 +1988,27 @@ class OptimizationApp:
             steps = validate_steps(request, case.sensitivity_settings if case.sensitivity_settings is not None
                                    else default_steps(request))
             recoveries = validate_recoveries(request, case.sensitivity_recoveries)
+            run_nominal = False
             if method == 'sensitivity':
-                if recoveries != [request['recovery']]:
-                    raise ValueError('Sensitivity uses the nominal solve recovery strategy only.')
-                if (case.result is None or not case.result.get('success')
+                if (recoveries != [request['recovery']]
+                        or case.result is None or not case.result.get('success')
                         or case.request != request or 'sensitivity_derivatives' not in case.result):
-                    raise ValueError('Run the nominal maximum-payload case before computing sensitivities.')
+                    if not messagebox.askyesno(
+                            'Run nominal scenario?',
+                            'The existing nominal result does not match the required successful '
+                            'maximum-payload scenario with sensitivity data.\n\n'
+                            f"Run the nominal scenario for {', '.join(recoveries)} using the current sensitivity settings, "
+                            'then calculate sensitivities? Existing case results will be retained.',
+                            parent=self.root):
+                        return
+                    run_nominal = True
             directory = self._new_job_directory(f'sensitivity_case{self.selected_case + 1}_')
             (directory / 'sensitivity_inputs.json').write_text(json.dumps(
-                dict(base_request=request, steps=steps, recoveries=recoveries, method=method), indent=2))
-            # Only use compatible successful computed cases as the baseline's initial guess.
-            if case.result is not None and case.result.get('success') and case.request == request:
+                dict(base_request=request, steps=steps, recoveries=recoveries, method=method,
+                     run_nominal=run_nominal), indent=2))
+            # Sampled baselines always use the built-in initial guess.
+            if (method != 'samples' and case.result is not None
+                    and case.result.get('success') and case.request == request):
                 with (directory / 'initial_solution.pickle').open('wb') as stream:
                     pickle.dump(case.result, stream)
             env = dict(os.environ, MPLBACKEND='Agg', PYTHONUNBUFFERED='1')
@@ -2028,7 +2029,7 @@ class OptimizationApp:
         self.sensitivity_recoveries = recoveries
         self.sensitivity_total = len(recoveries) * (
             1 + 2 * len(steps) if method == 'samples'
-            else 0)
+            else int(run_nominal))
         self.sensitivity_progress_evaluations = -1
         self.job_kind = 'sensitivity'
         self.running_case = self.selected_case

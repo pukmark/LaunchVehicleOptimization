@@ -12,10 +12,17 @@ last computed results for each case. The first column, `time_since_launch_s`,
 is launch-relative time in seconds; remaining columns identify the case,
 flight phase, measurement, and units. The file includes altitude, velocity
 components and speed, mass, specific acceleration, speed acceleration, Qdyn,
-controls, Isp, and saved orbital histories where available, including booster
+controls, Isp, and orbital histories where available, including booster
 return and reconstructed second-stage coast. Derived quantities have separate
 columns. Illustrated second burns are labelled and use their calculated
 physical start time rather than the plot's illustrative offset.
+
+Second-stage time histories include `inclination_deg`, `perigee_altitude_km`,
+and `apogee_altitude_km`, alongside inclination in radians and geocentric apsis
+radii in metres. Saved orbital histories use their original solver samples;
+reconstructed coast and illustrated second-burn elements are derived from their
+ECI states. Derived apogee is blank for unbound trajectories. Negative apsis
+altitudes are preserved during ascent.
 
 The CSV starts with a parameter block listing each selected case's constants once:
 computed payload mass (kg), launch vehicle name, launch site name/latitude/
@@ -26,6 +33,13 @@ the saved result and run request, so subsequent form edits do not change them.
 `DispesrionFactorsType` defaults; each changed setting also has a separate
 `dispersion.` parameter in its original model units. `{}` means all
 saved dispersions are nominal; unavailable metadata stays blank.
+The case summary displays the saved optimized `LaunchAz` converted from radians
+to degrees. CSV parameter rows include `launch_azimuth_rad`,
+`launch_azimuth_deg`, `payload_mass_kg`, and
+`second_stage_propellant_remaining_kg`. The residual uses the saved vehicle and
+dispersions and subtracts stage-two dry mass, payload, and the reserved final
+burn propellant from the final stage-two mass, matching the GUI estimate.
+
 Parameter rows begin with `#` and have case, parameter, and value fields.
 A blank line separates them from the time-series header and data; constants
 are not repeated as time-series columns. To load just the time data in pandas,
@@ -49,6 +63,13 @@ result plots. Multipliers are marked `×`; mass and
 altitude offsets use kg and m, and stage partition is a fractional offset.
 **Reset dispersion to defaults** restores the nominal factors.
 The **Sensitivity** tab has a dedicated **Run payload sensitivities** button.
+**Run sensitivities** reuses a successful matching maximum-payload nominal result
+with sensitivity data. If that result is unavailable, the GUI asks permission
+to run the required nominal scenario and then calculate sensitivities. Declining
+starts no work; approving retains the case's existing trajectory results.
+If the selected recovery strategies differ from the nominal run, the same
+confirmation allows a nominal solve for each selected strategy, followed by
+its analytic sensitivities.
 Choose the vehicle, recovery strategy, target orbit, launch site, and baseline
 dispersion in the right panel. The sweep always maximizes payload, independently
 of the fixed-payload entry, and holds the other settings fixed while changing
@@ -75,8 +96,9 @@ with the case. A failed strategy does not prevent the remaining strategies
 from running, and cancellation preserves completed results.
 
 The sweep re-solves the baseline and both ±step cases (`1 + 2 × parameters`
-solves per selected recovery strategy),
-using the optimized baseline as each perturbed trajectory's initial guess.
+solves per selected recovery strategy). Each baseline starts from the built-in
+initial guess. Every perturbed trajectory starts from a fresh copy of that
+optimized baseline.
 The table shows both maximum payloads, the central derivative
 `dP/dp = (P+ - P-) / (2 step)` in kg per parameter unit, and estimated payload
 change in kg and percent for a positive step. The chart ranks those signed
@@ -216,14 +238,16 @@ Starbase uses the [USACE Boca Chica facility location](https://www.swg.usace.arm
 Equator (0°, 0°) and North Pole (90°, 0°) are idealized reference sites; longitude
 at the pole defines the local heading convention. Site selection supplies launch
 geometry; geographic flight corridors are not modeled. Old saved cases load at
-Kennedy; **Reset GUI** also restores Kennedy for all three cases.
+Kennedy; **Reset GUI** also restores Kennedy for all four cases.
 
 **Payload mass [kg]** is saved independently for each case. Enter a positive
 value to fix the payload mass, or zero/any negative value to maximize payload
 (the default is `-1`). The computed case summary indicates whether its payload
 was fixed or maximized.
 
-Use the three case slots above the plots to compare runs. Select a case to
+Saved sessions from the three-case GUI remain compatible; Case 4 starts unused.
+
+Use the four case slots above the plots to compare runs. Select a case to
 edit its own vehicle, recovery, orbit, and dispersion settings; switching cases
 preserves even unfinished edits. Click **Run Case N** or **Recompute Case N**
 to solve the selected case. Each case has a distinct color (click **Color** to
@@ -233,7 +257,7 @@ cases with recovery results.
 
 ## Saving and restoring sessions
 
-The GUI automatically saves all three case setups (including unfinished edits),
+The GUI automatically saves all four case setups (including unfinished edits),
 latest completed results, case colors and visibility, selected case and plot tab,
 telemetry CSV path/color/display/column selection/time shift, and window layout.
 Settings are saved after edits and when the window closes, then restored on the
@@ -247,7 +271,7 @@ and **Load state…** to restore it later. Loading a state file also updates the
 automatic startup snapshot. A corrupt or incompatible file leaves the current
 GUI state unchanged.
 
-**Reset GUI** restores all three cases and display settings to their defaults and
+**Reset GUI** restores all four cases and display settings to their defaults and
 clears the current plots and telemetry selection. The reset is saved immediately.
 Previously saved optimization run folders remain on disk. **Reset dispersion to
 defaults** still resets only the selected case's dispersion factors.
@@ -384,7 +408,7 @@ lines, with dotted/dash-dot target lines in each case's color.
 Use **Load telemetry CSV…** above the plots to select a flight telemetry file.
 Telemetry uses a separate color and dashed lines with sample markers; its
 **Display telemetry**, **Color**, and **Clear** controls are independent of the
-three simulation cases. Loading a replacement file preserves the simulations.
+four simulation cases. Loading a replacement file preserves the simulations.
 Recognized measurements appear on their matching axes, including the detail
 tabs; missing samples remain gaps. Telemetry can also be viewed before solving.
 
@@ -547,6 +571,12 @@ convergence.
 
 ## Solver configuration and initial guesses
 
+Click **Run with built-in initial guess** beneath the Run/Recompute button to
+start the selected case without reusing its previous trajectory. This runs
+immediately with the current settings and regenerates the built-in seed. The
+previous result stays available while it computes. Normal Run/Recompute still
+reuses a compatible successful trajectory; other cases are unaffected.
+
 `LV_Optimization.SolveOptimiztion` accepts `ipopt_options` to override IPOPT
 settings, for example `{'linear_solver': 'mumps', 'max_iter': 250}`. The default
 uses MA97 when `/usr/local/lib/libcoinhsl.so` exists, otherwise MUMPS.
@@ -673,21 +703,16 @@ The telemetry CSV and optional `_raw.csv` use that video's basename under
 
 ## Known verification limits
 
-The preparation check ran 236 existing regression tests: 215 passed, 19 skipped,
-one failed, and one raised an error. The two outstanding checks are:
+Regression checks cover standalone result-file saving, GUI sensitivity state,
+optimizer initialization, and supported telemetry CSV formats. Display-dependent
+checks skip when a display is unavailable. These checks do not establish
+convergence of every complete launch/recovery optimization.
 
-- `test_regressions.OptimizerOutputTests.test_saved_results_and_orbital_radii`:
-  expects two saved result files, but the optimizer's standalone output-saving
-  block is commented out. GUI-worker saving has its own implementation.
-- `test_trajectory_3d.Trajectory3DTests.test_gui_tab_respects_display_selection_and_skips_scalar_telemetry`:
-  constructs the GUI without its constructor and lacks the sensitivity-panel
-  state used during refresh, producing an `AttributeError` for `selected_case`.
-
-The application and test sources were preserved during repository preparation.
-A clean Python 3.10 installation passed dependency consistency checks, application
-imports, loading all included telemetry CSVs, and a small IPOPT/MUMPS solve.
-This verifies installation and solver availability; it does not establish
-convergence of a complete launch/recovery optimization.
+The telemetry loader also accepts comparison exports, ignores their commented
+metadata, and restores only measured telemetry on the exported time axis.
+Raw acquisition logs such as `flight15-raw.csv` require selecting a vehicle and
+mapping the time and measurement units before import; they are not treated as
+unit-labelled extracted telemetry.
 
 ## Smooth final maneuver and regularized landing thrust
 

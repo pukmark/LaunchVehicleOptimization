@@ -28,8 +28,11 @@ def read_gui_state(path):
     state = json.loads(Path(path).read_text(encoding="utf-8"), object_hook=_decode)
     if not isinstance(state, dict) or state.get("version") != STATE_VERSION:
         raise ValueError("Unrecognized GUI settings format")
-    if not isinstance(state.get("cases"), list) or len(state["cases"]) != 3:
-        raise ValueError("GUI settings must contain three cases")
+    if not isinstance(state.get("cases"), list) or len(state["cases"]) not in (3, 4):
+        raise ValueError("GUI settings must contain three or four cases")
+    # Older sessions gain an unused fourth slot without changing saved results.
+    if len(state["cases"]) == 3:
+        state["cases"].append({})
     return state
 
 

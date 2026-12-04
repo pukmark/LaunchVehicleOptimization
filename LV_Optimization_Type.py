@@ -90,6 +90,8 @@ def _initial_launch_azimuth(model, local_state, inclination):
                                            headings[min(best+1, len(headings)-1)]),
                              method='bounded', options={'xatol': 1e-12})
     return float(result.x if result.success and result.fun < errors[best] else headings[best])
+    # return -0.22
+
 
 
 def _nominal_orbit_burn(model, local_state, azimuth, target):
@@ -600,6 +602,9 @@ class LV_Optimization(VLType):
         opti = ca.Opti()
         launch_limits = {name: float(getattr(self.booster, name))
                          for name in _SensitivityParameters.LAUNCH_LIMITS}
+        # Use the phase that enforces each limit, including caller overrides.
+        launch_limits['FairingSeparationAltitude'] = float(self.eci.FairingSeparationAltitude)
+        launch_limits['Booster_MaxDynamicPressure'] = float(self.rocket_return.Booster_MaxDynamicPressure)
         sensitivity_names = (sorted(_SensitivityParameters.SUPPORTED)
                              if compute_sensitivities and payload_mass_predefined <= 0 else [])
         lifted = _SensitivityParameters(opti, self.ScenarioDispersion, sensitivity_names, launch_limits)
@@ -707,10 +712,12 @@ class LV_Optimization(VLType):
 
         # Set the initial state
         init_time = 5.0
+        # Allow one second for engine buildup and clamp release before motion.
+        motion_time = init_time - 1.0
         init_acc = sl_thrust / (stack_mass + payload_mass) - self.booster.g0 * (self.booster.R0 / (self.booster.R0 + launch_altitude))**2
-        init_vz = init_acc * init_time
+        init_vz = init_acc * motion_time
         init_vx = 0.0
-        init_z = 0.5 * init_acc * init_time**2 + launch_altitude
+        init_z = 0.5 * init_acc * motion_time**2 + launch_altitude
         init_x = 0.0
         init_m = stack_mass + payload_mass - (sl_thrust / (sl_isp * self.booster.g0)) * init_time
 
@@ -762,8 +769,6 @@ class LV_Optimization(VLType):
 
         # Set the initial state - the final state of the boost phase transformed to ECI
         diagnostics.add(phase2, 'Time step lower bound', dt2 >= 0.1/self.eci.scaleT, self.eci.scaleT, 's')
-        diagnostics.add(phase2, 'Launch azimuth lower bound', LaunchAz >= -np.pi/2, 180. / np.pi, 'deg')
-        diagnostics.add(phase2, 'Launch azimuth upper bound', LaunchAz <= np.pi/2, 180. / np.pi, 'deg')
         if lifted.active:
             eci_pos, eci_vel = self.eci.local_to_eci_p(
                 ca.vertcat(x1f[0], 0.0, x1f[1]), ca.vertcat(x1f[2], 0.0, x1f[3]), LaunchAz, launch_altitude)
@@ -1006,7 +1011,7 @@ class LV_Optimization(VLType):
                 "ipopt": {
                 "linear_solver": linear_solver,
                 "mu_strategy": "adaptive",  # "adaptive" or "adaptive" Strategy for updating the barrier parameter
-                "tol": 1e-6,  # Convergence tolerance
+                "tol": 1e-7,  # Convergence tolerance
                 "max_iter": 400,  # Max iterations
                 "print_level": ipopt_print_freq,  # Verbosity level
                 'print_frequency_iter': 1,  # print_frequency_iter
@@ -1071,9 +1076,9 @@ class LV_Optimization(VLType):
             payload_mass_guess = payload_mass_predefined
 
         init_acc_guess = self.booster.FirstStage_SL_Thrust / (self.booster.LV_total_mass + payload_mass_guess) - self.booster.g0 * (self.booster.R0 / (self.booster.R0 + self.booster.LaunchAltitude))**2
-        init_vz_guess = init_acc_guess * init_time
+        init_vz_guess = init_acc_guess * motion_time
         init_vx_guess = 0.0
-        init_z_guess = 0.5 * init_acc_guess * init_time**2 + self.booster.LaunchAltitude
+        init_z_guess = 0.5 * init_acc_guess * motion_time**2 + self.booster.LaunchAltitude
         init_x_guess = 0.0
         init_m_guess = self.booster.LV_total_mass + payload_mass_guess - (self.booster.FirstStage_SL_Thrust / (self.booster.FirstStage_SL_Isp * self.booster.g0)) * init_time
         x0_guess = np.array([init_x_guess, init_z_guess, init_vx_guess, init_vz_guess, init_m_guess])
@@ -1322,7 +1327,7 @@ class LV_Optimization(VLType):
             u4_reentry_guess = reentry_thrust_max
             dt4_reentry_guess = 1.0 / self.rocket_return.scaleT
             iter = 0
-            v_final = 1100.0
+            v_final = 700.0
             while iter < 50:
                 x4_after_reentry_guess = self.rocket_return.dynamics_kp1_M20(x4_before_reentry_guess, u4_reentry_guess, dt4_reentry_guess)
                 x4_after_reentry_guess_unscaled = self.rocket_return.unscale_x(x4_after_reentry_guess)
@@ -1999,10 +2004,10 @@ class LV_Optimization(VLType):
             self.Solution['success'] = False
             self.Solution['solver_error'] = solve_error
 
-        # if output_dir is not None:
-        #     result_directory = Path(output_dir)
-        #     result_directory.mkdir(parents=True, exist_ok=True)
-        #     with (result_directory / filename).open('wb') as f:
-        #         pickle.dump(self.Solution, f)
+        if output_dir is not None:
+            result_directory = Path(output_dir)
+            result_directory.mkdir(parents=True, exist_ok=True)
+            with (result_directory / filename).open('wb') as f:
+                pickle.dump(self.Solution, f)
 
         return self.Solution

@@ -74,10 +74,10 @@ class VehicleDefinitionTests(unittest.TestCase):
         self.assertEqual(vehicle_name(configuration), 'Falcon 9 True')
         model = LV_Optimization(DispesrionFactorsType(), configuration)
         expected = {'EmptyFirstStageMass': 27100., 'FirstStagePropellentMass': 392700.,
-                    'FirstStage_SL_Thrust': 7158560.3005, 'FirstStage_Vac_Thrust': 7345916.348749999,
-                    'FirstStage_SL_Isp': 260.68, 'FirstStage_Vac_Isp': 274.89,
+                    'FirstStage_SL_Thrust': 7015389., 'FirstStage_Vac_Thrust': 7577892.,
+                    'FirstStage_SL_Isp': 266., 'FirstStage_Vac_Isp': 287.7,
                     'SecondStage_Thrust': 892405.15, 'SecondStage_Vac_Isp': 350.,
-                    'Booster_Cd0': 2.1, 'Booster_MaxDynamicPressure': 75000.}
+                    'Booster_Cd0': 2., 'Booster_MaxDynamicPressure': 70000.}
         for phase in (model.booster, model.eci, model.boostback, model.rocket_return):
             for name, value in expected.items():
                 self.assertAlmostEqual(getattr(phase, name), value)

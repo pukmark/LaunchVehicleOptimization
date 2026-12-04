@@ -74,6 +74,49 @@ class TrajectoryCSVTests(unittest.TestCase):
             export_trajectory_csv(path, [('Case 1', {}, None)])
             np.testing.assert_array_equal(pd.read_csv(path, comment='#').iloc[:, 0], [900, 901])
 
+    def test_orbital_histories_use_saved_samples_and_gui_units(self):
+        radius = 6378137. + 200000.
+        state = np.zeros((7, 3))
+        state[0] = radius
+        state[4] = 7800.
+        state[6] = 10000.
+        # Deliberately distinct saved elements ensure export uses saved histories.
+        solution = {'t2_vec': np.array([10., 11., 11.]), 'x2': state,
+                    'alt2_sol': np.full(3, 200000.),
+                    'i2_sol': np.deg2rad([28., 29., 30.]),
+                    'apogee2_sol': 6378137. + np.array([200000., 250000., 300000.]),
+                    'perigee2_sol': 6378137. + np.array([-100000., 0., 100000.])}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'orbit.csv'
+            export_trajectory_csv(path, [('Case 1', solution, None)])
+            data = pd.read_csv(path, comment='#')
+            prefix = 'Case 1.stage2_before_fairing.'
+            np.testing.assert_array_equal(data['time_since_launch_s'], [10., 11., 11.])
+            np.testing.assert_allclose(data[prefix + 'inclination_deg'], [28., 29., 30.])
+            np.testing.assert_allclose(data[prefix + 'apogee_altitude_km'], [200., 250., 300.])
+            np.testing.assert_allclose(data[prefix + 'perigee_altitude_km'], [-100., 0., 100.])
+            np.testing.assert_allclose(data[prefix + 'inclination_rad'], solution['i2_sol'])
+            np.testing.assert_allclose(data[prefix + 'apogee_radius_m'], solution['apogee2_sol'])
+
+    def test_reconstructed_burn_orbit_uses_eci_state(self):
+        from LV_Type_scaled import VLType
+        radius = VLType.R0 + 400000.
+        inclination = np.deg2rad(51.6)
+        speed = np.sqrt(VLType.mu / radius)
+        state = np.zeros((7, 2))
+        state[0], state[4], state[5], state[6] = radius, speed*np.cos(inclination), speed*np.sin(inclination), 10000.
+        burn = {'time': np.array([100., 101.]), 'physical_start': 900., 'state': state,
+                'altitude': np.full(2, 400000.), 'thrust': np.ones((3, 2)), 'isp': 300.}
+        with tempfile.TemporaryDirectory() as directory, patch('TrajectoryCSV.second_burn_history', return_value=burn):
+            path = Path(directory) / 'circular.csv'
+            export_trajectory_csv(path, [('Case 1', {}, None)])
+            data = pd.read_csv(path, comment='#')
+            prefix = 'Case 1.stage2_burn2_illustration.'
+            np.testing.assert_allclose(data['time_since_launch_s'], [900., 901.])
+            np.testing.assert_allclose(data[prefix + 'inclination_deg'], 51.6)
+            for apsis in ('apogee', 'perigee'):
+                np.testing.assert_allclose(data[prefix + apsis + '_altitude_km'], 400.)
+
     def test_empty_selection_does_not_create_file(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'out.csv'
@@ -119,6 +162,27 @@ class TrajectoryCSVTests(unittest.TestCase):
             self.assertEqual(parameters['Case 3', 'target_apogee_altitude_km'], '')
             self.assertFalse(any(case == 'Case 2' for case, _ in parameters))
             self.assertFalse(any(column.startswith('Case 2.') for column in data))
+
+    def test_optimized_azimuth_payload_and_residual_use_saved_result(self):
+        state = np.zeros((7, 2))
+        # Saved Falcon 9 dry mass is 4000 + 500 kg; the reserved burn uses 800 kg.
+        state[6, -1] = 4500. + 12500. + 800. + 1234.5
+        solution = dict(self.solution(), configuration=1, LaunchAz=np.array(np.deg2rad(-43.2)),
+                        payload_mass=12500., x3=state, propellant_mass_for_final_dv=800.,
+                        dispersion={'SecondStage_EmptyMass': 500.})
+        request = {'configuration': 2, 'payload_mass_predefined': 10000.,
+                   'LaunchAz': 1., 'dispersion': {}}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'optimized.csv'
+            export_trajectory_csv(path, [('Case 1', solution, None), ('Case 2', self.solution(), None)],
+                                  case_requests={'Case 1': request})
+            values = self.parameters(path)
+            self.assertAlmostEqual(float(values['Case 1', 'launch_azimuth_deg']), -43.2)
+            self.assertAlmostEqual(float(values['Case 1', 'launch_azimuth_rad']), np.deg2rad(-43.2))
+            self.assertEqual(float(values['Case 1', 'payload_mass_kg']), 12500.)
+            self.assertAlmostEqual(float(values['Case 1', 'second_stage_propellant_remaining_kg']), 1234.5)
+            for key in ('launch_azimuth_rad', 'launch_azimuth_deg', 'second_stage_propellant_remaining_kg'):
+                self.assertEqual(values['Case 2', key], '')
 
     def test_metadata_falls_back_to_saved_request(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -20,6 +20,11 @@ LAUNCH_PARAMETERS = ('FirstStage_MaxDynamicPressure', 'Booster_MaxDynamicPressur
 LAUNCH_UNITS = dict(zip(LAUNCH_PARAMETERS, ('Pa', 'Pa', 'Pa', 'm', 'm/s²')))
 
 
+def _solve_nominal(request, init_guess=None):
+    """Enable derivatives for nominal solves; sampled/fitting solves skip them."""
+    return _solve_candidate(request, init_guess=init_guess, compute_sensitivities=True)
+
+
 def parameter_values(request):
     model = VLType()
     model.ApplyVehicleConfiguration(request['configuration'])
@@ -111,13 +116,48 @@ def validate_steps(request, steps):
 
 
 def compute_sensitivities(base_request, steps, *, initial_solution=None,
-                          checkpoint=None, cancel_callback=None, recoveries=None):
+                          checkpoint=None, cancel_callback=None, recoveries=None,
+                          run_nominal=False, solve=None):
     """Read payload derivatives stored by the nominal sensitivity-enabled solve."""
     request = sensitivity_request(base_request)
     steps = validate_steps(request, steps)
     strategies = validate_recoveries(request, recoveries)
+    if len(strategies) > 1 and run_nominal:
+        return _compute_recoveries(request, steps, strategies, run=compute_sensitivities,
+                                   total_per_strategy=1, run_nominal=True, solve=solve,
+                                   initial_solution=initial_solution, checkpoint=checkpoint,
+                                   cancel_callback=cancel_callback)
     if strategies != [request['recovery']]:
-        raise ValueError('Sensitivity uses the nominal solve recovery strategy only.')
+        if not run_nominal:
+            raise ValueError('Permission to run the selected nominal recovery scenario is required.')
+        request['recovery'] = strategies[0]
+    if run_nominal:
+        report = dict(request=request, steps=steps, baseline=None, rows=[],
+                      evaluations=0, total=1, termination='Running')
+
+        def publish():
+            if checkpoint:
+                checkpoint(deepcopy(report))
+
+        publish()
+        if cancel_callback and cancel_callback():
+            report['termination'] = 'Cancelled'
+            publish()
+            return report
+        print(f"Running the approved {request['recovery']} nominal maximum-payload scenario.", flush=True)
+        try:
+            initial_solution = (solve or _solve_nominal)(request, init_guess=initial_solution)
+            if not initial_solution.get('success'):
+                raise ValueError(initial_solution.get('return_status', 'Solver did not converge'))
+        except Exception as exc:
+            report.update(evaluations=1, baseline=dict(payload=None, error=str(exc)),
+                          termination='Baseline failed; no sensitivities computed')
+            publish()
+            return report
+        if cancel_callback and cancel_callback():
+            report.update(evaluations=1, termination='Cancelled')
+            publish()
+            return report
     if not initial_solution or not initial_solution.get('success'):
         raise ValueError('Run the nominal maximum-payload case before computing sensitivities.')
 
@@ -137,7 +177,7 @@ def compute_sensitivities(base_request, steps, *, initial_solution=None,
                          status='Failed' if derivative is None else 'Analytic',
                          errors={'sensitivity': error or 'Sensitivity unavailable'} if derivative is None else {}))
     report = dict(request=request, steps=steps, baseline=dict(payload=payload, error=error),
-                  rows=rows, evaluations=0, total=0,
+                  rows=rows, evaluations=int(run_nominal), total=int(run_nominal),
                   termination=('Complete with failed parameters'
                                if any(row['errors'] for row in rows) else 'Complete'))
     if checkpoint:
@@ -149,6 +189,7 @@ def compute_sampled_sensitivities(base_request, steps, *, solve=None, initial_so
                                   checkpoint=None, cancel_callback=None, recoveries=None):
     """Hold all other settings fixed and estimate d(max payload)/d(parameter).
 
+    The nominal baseline always starts from the built-in initial guess.
     Failed optimizations never contribute to a derivative. Each perturbed solve
     starts from the same newly optimized baseline to avoid sweep-order effects.
     """
@@ -191,11 +232,7 @@ def compute_sampled_sensitivities(base_request, steps, *, solve=None, initial_so
         report['termination'] = 'Cancelled'
         publish()
         return report
-    guess = initial_solution if request['recovery'] == base_request['recovery'] else None
-    if (guess is not None and isinstance(solver_request['configuration'], dict)
-            and guess.get('configuration', request['configuration']) == request['configuration']):
-        guess = deepcopy(guess)
-        guess['configuration'] = deepcopy(solver_request['configuration'])
+    guess = None  # Recompute the nominal case from the built-in initial guess.
     report['reproducibility'] = run_snapshot(solver_request, guess, custom_solver=custom_solver)
     report['solver_request'] = deepcopy(solver_request)
     baseline, payload, error = evaluate(solver_request, guess)
@@ -308,7 +345,10 @@ def worker(directory):
     method = settings.pop('method', 'sensitivity')
     if method not in {'samples', 'sensitivity'}:
         raise ValueError(f'Unknown sensitivity method: {method}')
+    run_nominal = settings.pop('run_nominal', False)
     run = compute_sampled_sensitivities if method == 'samples' else compute_sensitivities
+    if method == 'sensitivity':
+        settings['run_nominal'] = run_nominal
     run(**settings, initial_solution=initial, checkpoint=checkpoint,
         cancel_callback=lambda: (directory / 'CANCEL').exists())
 

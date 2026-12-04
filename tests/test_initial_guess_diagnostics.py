@@ -111,6 +111,17 @@ class ConstraintDiagnosticTests(unittest.TestCase):
 
 
 class PhaseDiagnosticTests(unittest.TestCase):
+    def test_initial_state_preserves_one_second_engine_buildup_delay(self):
+        model = LV_Optimization(DispesrionFactorsType())
+        solution, _, _, _ = self.solve('EXP', model=model, payload_mass_predefined=10000.)
+        acceleration = (model.booster.FirstStage_SL_Thrust / (model.booster.LV_total_mass + 10000.)
+                        - model.booster.g0 * (model.booster.R0 /
+                          (model.booster.R0 + model.booster.LaunchAltitude))**2)
+        motion_time = solution['t1_vec'][0] - 1.
+        initial = solution['x1'][:, 0]
+        self.assertAlmostEqual(initial[3], acceleration * motion_time)
+        self.assertAlmostEqual(initial[1], model.booster.LaunchAltitude + .5 * acceleration * motion_time**2)
+
     def solve(self, strategy, model=None, **kwargs):
         model = model or LV_Optimization(DispesrionFactorsType())
         reports = []

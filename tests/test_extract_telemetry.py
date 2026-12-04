@@ -124,7 +124,14 @@ class SanityTests(unittest.TestCase):
         self.assertNotIn("velocity2", history)
 
 
-class RecoveryModeTests(unittest.TestCase):
+class MainWorkflowTestCase(unittest.TestCase):
+    def setUp(self):
+        picker = patch.object(extract, 'choose_zero_frame', return_value=7)
+        self.picker = picker.start()
+        self.addCleanup(picker.stop)
+
+
+class RecoveryModeTests(MainWorkflowTestCase):
     def test_exp_disables_booster_gauges_exactly_at_separation(self):
         shape = (720, 1280, 3)
         before = extract.rois_at_time(shape, .9, 1, "EXP")
@@ -162,7 +169,7 @@ class RecoveryModeTests(unittest.TestCase):
             run.assert_not_called()
 
 
-class Phase3Tests(unittest.TestCase):
+class Phase3Tests(MainWorkflowTestCase):
     def test_switches_to_stage2_only_layout_exactly_at_landing(self):
         shape = (720, 1280, 3)
         for mode in extract.RECOVERY_MODES:
@@ -207,14 +214,21 @@ class Phase3Tests(unittest.TestCase):
 
     def test_cli_passes_landing_time_to_extraction_and_preview(self):
         with patch.object(extract, 'extract_telemetry_to_csv') as run:
-            extract.main(['--video', 'local.mp4', '--landing', '900'])
+            extract.main(['--video', 'local.mp4', '--separation', '600', '--landing', '900'])
             self.assertEqual(run.call_args.kwargs['landing_sec'], 900.)
         with patch.object(extract, 'show_sample_frame') as preview:
-            extract.main(['--video', 'local.mp4', '--phase3-start', '900', '--preview'])
+            extract.main(['--video', 'local.mp4', '--separation', '600', '--phase3-start', '900', '--preview'])
             self.assertEqual(preview.call_args.kwargs['landing_sec'], 900.)
 
 
-class DownloadTests(unittest.TestCase):
+class DownloadTests(MainWorkflowTestCase):
+    def setUp(self):
+        super().setUp()
+        # Download tests use a fixed URL independent of user settings.
+        url = patch.object(extract, 'VIDEO_URL', 'https://example.com/broadcast', create=True)
+        url.start()
+        self.addCleanup(url.stop)
+
     def test_downloads_only_requested_interval_and_records_original_clock(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'broadcast.mp4'
@@ -260,6 +274,25 @@ class DownloadTests(unittest.TestCase):
                 run.assert_not_called()
                 self.assertEqual(path.read_bytes(), b'original video')
 
+    def test_cli_uses_configured_existing_file_without_downloading(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'cached.mp4'
+            path.write_bytes(b'original video')
+            path.with_suffix('.mp4.clip.json').write_text(json.dumps({
+                'url': 'previous broadcast', 'start': 604., 'end': 1130.}))
+            with patch.object(extract, 'VIDEO_FILENAME', path), \
+                 patch.object(extract, 'download_video') as download, \
+                 patch.object(extract, 'extract_telemetry_to_csv') as run, \
+                 contextlib.redirect_stdout(io.StringIO()):
+                extract.main(['--start', '610', '--end', '1120'])
+                download.assert_not_called()
+                self.assertEqual(run.call_args.kwargs['video_path'], path)
+                self.assertEqual(run.call_args.args, (6., 516.))
+                self.assertEqual(run.call_args.kwargs['video_time_offset'], 604.)
+                self.assertEqual(path.read_bytes(), b'original video')
+                self.picker.assert_called_once_with(path, 6., video_time_offset=604.)
+                self.assertEqual(run.call_args.kwargs['first_frame'], 7)
+
     def test_invalid_intervals_fail_before_downloading(self):
         with patch.object(extract, 'run_cmd') as run:
             for start, end in ((-1, 10), (np.nan, 10), (np.inf, 10),
@@ -269,10 +302,13 @@ class DownloadTests(unittest.TestCase):
             run.assert_not_called()
 
     def test_cli_download_range_and_preview_use_local_seek_and_original_phase_clock(self):
+        missing_file = patch.object(Path, 'is_file', return_value=False)
+        missing_file.start()
+        self.addCleanup(missing_file.stop)
         with patch.object(extract, 'download_video', return_value=604.) as download, \
              patch.object(extract, 'extract_telemetry_to_csv') as run:
             extract.main(['--t1', '604', '--t2', '1130', '--separation', '755'])
-            download.assert_called_once_with(604., 1130.)
+            download.assert_called_once_with(603.5, 1130.)
             self.assertEqual(run.call_args.args, (0., 526.))
             self.assertEqual(run.call_args.kwargs['video_time_offset'], 604.)
             self.assertEqual(run.call_args.kwargs['separation_sec'], 755.)
@@ -311,8 +347,17 @@ class FakeCapture:
         self.position += 1
         return self.position <= self.count
 
+    def set(self, key, value):
+        if key == extract.cv2.CAP_PROP_POS_FRAMES:
+            self.position = int(value)
+            return True
+        return False
+
     def retrieve(self):
         return True, np.zeros((720, 1280, 3), dtype=np.uint8)
+
+    def read(self):
+        return self.retrieve() if self.grab() else (False, None)
 
     def release(self):
         self.released = True
@@ -330,6 +375,45 @@ class WindowTestCase(unittest.TestCase):
             mock = patch.object(extract.cv2, name, return_value=-1 if name == "waitKey" else None)
             self.gui[name] = mock.start()
             self.addCleanup(mock.stop)
+
+
+class ZeroFramePickerTests(WindowTestCase):
+    def test_steps_one_frame_at_a_time_from_half_second_before_start(self):
+        cap = FakeCapture(30)
+        with patch.object(extract.cv2, 'VideoCapture', return_value=cap), \
+             patch.object(cap, 'get', return_value=10.), \
+             patch.object(extract.cv2, 'getWindowProperty', return_value=1), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.gui['waitKey'].side_effect = [ord('n'), ord(' '), 13]
+            selected = extract.choose_zero_frame('clip.mp4', 1., video_time_offset=600.)
+        self.assertEqual(selected, 7)  # Start at frame 5, then advance twice.
+        self.assertEqual(cap.position, 8)
+        self.assertEqual(self.gui['imshow'].call_count, 3)
+        self.assertTrue(cap.released)
+        self.gui['destroyWindow'].assert_called_once()
+
+    def test_short_lead_in_clamps_to_first_frame(self):
+        cap = FakeCapture(2)
+        with patch.object(extract.cv2, 'VideoCapture', return_value=cap), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.gui['waitKey'].return_value = 13
+            self.assertEqual(extract.choose_zero_frame('clip.mp4', .2), 0)
+        self.assertTrue(cap.released)
+
+    def test_cancel_and_end_of_video_release_capture(self):
+        for key in (ord('q'), 27, ord('n')):
+            cap = FakeCapture(1)
+            with self.subTest(key=key), \
+                 patch.object(extract.cv2, 'VideoCapture', return_value=cap), \
+                 patch.object(extract.cv2, 'getWindowProperty', return_value=1), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                self.gui['waitKey'].return_value = key
+                if key == ord('n'):
+                    with self.assertRaisesRegex(RuntimeError, 'end of the video'):
+                        extract.choose_zero_frame('clip.mp4', 0.)
+                else:
+                    self.assertIsNone(extract.choose_zero_frame('clip.mp4', 0.))
+                self.assertTrue(cap.released)
 
 
 class PaddleFallbackTests(unittest.TestCase):
@@ -521,6 +605,44 @@ class CorrectionPreviewTests(WindowTestCase):
 
 
 class ExtractionTests(WindowTestCase):
+    def test_cli_passes_first_frame_and_overrides_start_for_a_cached_clip(self):
+        with patch.object(extract, "video_clip_info", return_value={"start": 5000}), \
+             patch.object(extract, "extract_telemetry_to_csv") as run:
+            extract.main(["--video", "clip.mp4", "--first-frame", "42", "--end", "5100"])
+        self.assertEqual(run.call_args.kwargs["first_frame"], 42)
+        self.assertEqual(run.call_args.args, (0., 100.))
+        self.assertEqual(run.call_args.kwargs["video_time_offset"], 5000.)
+
+    def test_selected_frame_sets_zero_and_timetags_increment_without_timer_ocr(self):
+        cap = FakeCapture(165)
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(extract.cv2, "VideoCapture", return_value=cap), \
+             patch.object(cap, "get", side_effect=lambda key: {
+                 extract.cv2.CAP_PROP_FPS: 2.5,
+                 extract.cv2.CAP_PROP_FRAME_COUNT: 165}[key]), \
+             patch.object(extract, "ocr_gauge_robust", return_value="1"), \
+             patch.object(extract, "ocr_time_robust", side_effect=AssertionError("timer OCR used")), \
+             patch("builtins.input", side_effect=AssertionError("unexpected prompt")), \
+             contextlib.redirect_stdout(io.StringIO()):
+            result = extract.extract_telemetry_to_csv(
+                1000, first_frame=4, video_path=Path(directory) / "clip.mp4",
+                output_dir=directory, debug=False, separation_sec=None,
+                video_time_offset=600, save_raw=True)
+            self.assertEqual(result["time_str_primary"].iloc[:3].tolist(),
+                             ["00:00:00", "00:00:01", "00:00:02"])
+            self.assertEqual(result["time_str_primary"].iloc[59:62].tolist(),
+                             ["00:00:59", "00:01:00", "00:01:01"])
+            self.assertEqual(result["t_video_sec"].iloc[0], 601.6)
+            raw = pd.read_csv(Path(directory) / "clip_raw.csv")
+            self.assertEqual(raw["frame_idx"].iloc[:3].tolist(), [4, 6, 9])
+            self.assertEqual(raw["time_str_primary"].tolist(), result["time_str_primary"].tolist())
+        self.assertTrue(cap.released)
+
+    def test_invalid_first_frame_is_rejected(self):
+        for index in (-1, 1.5, True):
+            with self.subTest(index=index), self.assertRaisesRegex(ValueError, "First frame"):
+                extract.extract_telemetry_to_csv(first_frame=index)
+
     def test_fallback_stage2_reading_is_saved_without_manual_input(self):
         cap = FakeCapture(2)
         self.fallback.return_value = "20000"

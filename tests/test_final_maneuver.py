@@ -94,7 +94,7 @@ class SmoothFormulationTests(unittest.TestCase):
     def test_return_thrust_is_regularized_retrograde_with_throttle_only(self):
         model = self.model.rocket_return
         self.assertEqual(model.dynamics.size1_in(1), 1)
-        mass, throttle, epsilon = model.EmptyFirstStageMass, .2, 1e-3
+        mass, throttle, epsilon = model.EmptyFirstStageMass, .2, model.VELOCITY_EPSILON_MPS
         for velocity in ([0., 0.], [1e-7, -1e-7], [20., -100.]):
             with self.subTest(velocity=velocity):
                 state = model.scale_x([0, 10, *velocity, mass])

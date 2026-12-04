@@ -23,7 +23,7 @@ from VehicleDefinitions import BUILTIN_VEHICLES
 from OptimizationGUI import (
     DispesrionFactorsType, OptimizationApp, draw_phase, nominal_request,
     parse_dispersion, parse_target_orbit, run_optimization, worker,
-    orbital_diagnostics, thrust_velocity_angle, second_stage_propellant_remaining,
+    orbital_diagnostics, thrust_velocity_angle, second_stage_propellant_remaining, launch_azimuth_text,
     default_case_inputs, RECOVERY, VEHICLES, VLType, stage_two_speed_acceleration, ComparisonCase,
 )
 
@@ -32,7 +32,7 @@ class CaseSettingsImportTests(unittest.TestCase):
     def make_app(self):
         app = OptimizationApp.__new__(OptimizationApp)
         app.process, app.selected_case, app.loading_case = None, 0, False
-        app.cases = [ComparisonCase(f'Case {i + 1}', color) for i, color in enumerate(('blue', 'red', 'green'))]
+        app.cases = [ComparisonCase(f'Case {i + 1}', color) for i, color in enumerate(('blue', 'red', 'green', 'orange'))]
         app.capture_inputs = Mock(side_effect=lambda: deepcopy(app.cases[app.selected_case].draft))
         app.load_case_form, app.status = Mock(), Mock()
         return app
@@ -79,6 +79,17 @@ class CaseSettingsImportTests(unittest.TestCase):
         app.import_case_settings(1, 0)
         app.load_case_form.assert_not_called()
 
+    def test_fourth_case_imports_and_supplies_settings(self):
+        app = self.make_app()
+        app.cases[0].computed_inputs = default_case_inputs()
+        app.cases[0].computed_inputs['payload_mass'] = '4000'
+        app.import_case_settings(3, 0)
+        self.assertEqual(app.cases[3].draft['payload_mass'], '4000')
+        app.cases[3].computed_inputs = deepcopy(app.cases[3].draft)
+        app.import_case_settings(1, 3)
+        self.assertEqual(app.cases[1].draft['payload_mass'], '4000')
+        self.assertIsNot(app.cases[1].draft, app.cases[3].computed_inputs)
+
     def test_import_restores_custom_vehicle_snapshot(self):
         app = self.make_app()
         source = app.cases[0]
@@ -103,7 +114,8 @@ class CaseSettingsImportTests(unittest.TestCase):
         app.populate_case_import_menu(menu, 1)
         commands = menu.add_command.call_args_list
         self.assertEqual([call.kwargs['label'] for call in commands],
-                         ['From Case 1 · last-run settings', 'From Case 3 · current settings'])
+                         ['From Case 1 · last-run settings', 'From Case 3 · current settings',
+                          'From Case 4 · current settings'])
         commands[0].kwargs['command']()
         app.import_case_settings.assert_called_once_with(1, 0)
 
@@ -375,6 +387,11 @@ class DispersionFormTests(unittest.TestCase):
 
 
 class RemainingPropellantTests(unittest.TestCase):
+    def test_azimuth_display_uses_saved_launchaz_in_degrees(self):
+        self.assertEqual(launch_azimuth_text({'LaunchAz': np.array(np.deg2rad(-43.2))}), '-43.20°')
+        self.assertEqual(launch_azimuth_text({'LaunchAz': np.array([np.deg2rad(80.)])}), '80.00°')
+        self.assertEqual(launch_azimuth_text({}), 'unavailable')
+
     def test_payload_separation_subtracts_dispersed_dry_mass_and_final_burn(self):
         for configuration, dry, first_prop, second_prop in ((1, 4000, 395700, 92670),
                                                             (2, 85000, 3250000, 1500000),
@@ -836,7 +853,7 @@ class ResultRenderingTests(unittest.TestCase):
             telemetry_path = Path(directory) / "telemetry.csv"
             telemetry_path.write_text("time_s,altitude_m,speed_mps\n0,10,10\n10,100,100\n")
             app = self.make_app(directory)
-            for index in range(3):
+            for index in range(len(app.cases)):
                 app.select_case(index)
                 app.payload_mass.set(str(12000 + index * 100))
                 app.orbit_variables["apogee"].set(str(300 + index * 100))
@@ -861,11 +878,11 @@ class ResultRenderingTests(unittest.TestCase):
             expected = [deepcopy(item.draft) for item in app.cases]
             app.close()  # Closing must flush without waiting for the debounce timer.
             restored = self.make_app(directory)
-            self.assertEqual(restored.selected_case, 2)
-            self.assertEqual(restored.capture_inputs(), expected[2])
+            self.assertEqual(restored.selected_case, 3)
+            self.assertEqual(restored.capture_inputs(), expected[3])
             self.assertEqual([item.draft for item in restored.cases], expected)
             self.assertEqual(restored.cases[0].color, "#123456")
-            self.assertEqual([item.get() for item in restored.case_visible], [True, False, True])
+            self.assertEqual([item.get() for item in restored.case_visible], [True, False, True, True])
             np.testing.assert_array_equal(restored.cases[0].result["x2"], case.result["x2"])
             self.assertEqual(restored.cases[0].request, case.request)
             self.assertTrue(restored.cases[0].edited)
@@ -1231,11 +1248,44 @@ class ResultRenderingTests(unittest.TestCase):
             app.reset_defaults()
             self.assertEqual(float(app.variables["FirstStageThrust"].get()), 1.0)
 
+    def test_fourth_case_run_export_restore_and_reset(self):
+        from GUIState import read_gui_state
+        from TrajectoryCSV import export_trajectory_csv
+        import pandas as pd
+        with tempfile.TemporaryDirectory() as directory:
+            app = self.make_app(directory)
+            app.select_case(3)
+            self.assertEqual(app.run_button['text'], 'Run Case 4')
+            app.import_case_settings(3, 0)
+            result = deepcopy(self.results['EXP'])
+            with patch('OptimizationGUI.subprocess.Popen', side_effect=self.fake_worker(result)):
+                app.run(use_builtin_guess=True)
+            fourth = app.cases[3]
+            self.assertIsNotNone(fourth.result)
+            self.assertEqual(app.run_button['text'], 'Recompute Case 4')
+            self.assertIn('Case 4', app.summary.get())
+            self.assertEqual(app.figures['First stage'].axes[0].lines[0].get_label(), 'Case 4')
+            output = Path(directory) / 'fourth.csv'
+            export_trajectory_csv(output, [(fourth.name, fourth.result, fourth.request['target_orbit'])])
+            self.assertIn('Case 4.stage1.mass_kg', pd.read_csv(output, comment='#'))
+            app.case_visible[3].set(False)
+            app.refresh_comparison()
+            self.assertEqual(len(app.figures['First stage'].axes), 0)
+            app.case_visible[3].set(True)
+            app.save_state()
+            restored = self.make_app(directory)
+            self.assertEqual(restored.selected_case, 3)
+            self.assertEqual(len(read_gui_state(app.state_path)['cases']), 4)
+            np.testing.assert_array_equal(restored.cases[3].result['x1'], fourth.result['x1'])
+            restored.reset_gui()
+            self.assertEqual(len(restored.cases), 4)
+            self.assertTrue(all(case.result is None for case in restored.cases))
+
     def test_three_cases_overlay_colors_visibility_and_recomputation(self):
         with tempfile.TemporaryDirectory() as directory:
             app = self.make_app(directory)
-            self.assertEqual(len(app.cases), 3)
-            self.assertEqual(len({c.color for c in app.cases}), 3)
+            self.assertEqual(len(app.cases), 4)
+            self.assertEqual(len({c.color for c in app.cases}), 4)
             for index, recovery in enumerate(("EXP", "ASDS", "RTLS")):
                 app.select_case(index)
                 self.assertEqual(app.payload_mass.get(), "-1")
@@ -1256,9 +1306,9 @@ class ResultRenderingTests(unittest.TestCase):
             self.assertEqual(len(first.axes[0].lines), 3)
             self.assertEqual(len(first.axes[6].lines), 3)
             self.assertEqual([line.get_color() for line in first.axes[0].lines],
-                             [case.color for case in app.cases])
+                             [case.color for case in app.cases[:3]])
             self.assertEqual([line.get_label() for line in first.axes[0].lines],
-                             [case.name for case in app.cases])
+                             [case.name for case in app.cases[:3]])
             self.assertEqual(len(app.figures["Booster"].axes[0].lines), 2)
             self.assertEqual(len(app.figures["Booster"].axes[6].lines), 2)
             self.assertEqual([curve.get_color() for curve in app.figures["Booster"].axes[6].lines],

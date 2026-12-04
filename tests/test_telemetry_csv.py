@@ -150,7 +150,11 @@ class TelemetryTests(unittest.TestCase):
         state = [0, 10000, 100, -300, 30000]
         loads = aerodynamic_loads([10000], [np.hypot(100, 300)], density_factor=1.44)
         self.assertAlmostEqual(loads["pressure"][0], float(model.dynamic_pressure_fun(model.scale_x(state))) / 1000)
-        self.assertAlmostEqual(loads["heat_flux"][0], float(model.heat_flux_fun(model.scale_x(state))) / 1000)
+        # Return dynamics smooth the speed norm by 0.1 m/s; telemetry uses
+        # the measured speed. Bound that small, intentional approximation.
+        np.testing.assert_allclose(loads["heat_flux"][0],
+                                   float(model.heat_flux_fun(model.scale_x(state))) / 1000,
+                                   rtol=2e-7, atol=0)
 
     def test_telemetry_loads_are_derived_after_stage_routing_and_keep_csv_readings(self):
         data = self.load("time_s,altitude_km,speed_kmh,booster_altitude_km,booster_speed_mps,booster_dynamic_pressure_kpa,booster_heat_flux_w_m2\n"
@@ -195,7 +199,8 @@ class TelemetryTests(unittest.TestCase):
 
     def test_shipped_telemetry_formats(self):
         root = Path(__file__).resolve().parents[1] / 'falcon9_telemetry'
-        paths = sorted(root.glob('*.csv'))
+        # Raw acquisition logs are not unit-labelled telemetry datasets.
+        paths = sorted([*root.glob('falcon9*.csv'), *root.glob('*_Telem_CompareData.csv')])
         self.assertTrue(paths)
         for path in paths:
             with self.subTest(name=path.name):
@@ -203,6 +208,24 @@ class TelemetryTests(unittest.TestCase):
                 self.assertGreater(len(data.time), 0)
                 self.assertTrue(any('speed' in group for group in data.groups.values()))
                 self.assertTrue(any('altitude' in group for group in data.groups.values()))
+
+    def test_raw_flight_log_requires_explicit_vehicle_and_unit_mapping(self):
+        with self.assertRaisesRegex(ValueError, "Raw flight log requires conversion"):
+            self.load('veh,met,alt,spd\nship42,100,200,300\n')
+
+    def test_comparison_export_uses_measured_groups_and_exported_time(self):
+        data = self.load('# Case,Parameter,Value\n# Case 1,payload_mass_kg,123\n\n'
+                         'time_since_launch_s,Case 1.stage1.altitude_m,'
+                         'telemetry.stage1.altitude_km,telemetry.stage1.speed_mps,'
+                         'telemetry.stage2.speed_mps,telemetry.booster.speed_mps,'
+                         'telemetry.original.time_str_primary\n'
+                         '2,99999,1,100,,,00:00:00\n'
+                         '3,99999,,,200,50,00:00:01\n')
+        np.testing.assert_allclose(data.time, [2, 3])
+        self.assertEqual(data.groups['primary'], {})
+        np.testing.assert_allclose(data.groups['stage1']['altitude'], [1, np.nan])
+        np.testing.assert_allclose(data.groups['stage2']['speed'], [np.nan, 200])
+        np.testing.assert_allclose(data.groups['booster']['speed'], [np.nan, 50])
 
     def test_numerical_acceleration_unequal_intervals_and_deceleration(self):
         np.testing.assert_allclose(numerical_acceleration([0, .5, 2, 4], [10, 12, 18, 14]),

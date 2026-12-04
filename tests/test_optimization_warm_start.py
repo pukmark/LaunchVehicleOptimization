@@ -6,11 +6,12 @@ from pathlib import Path
 import pickle
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 
-from OptimizationGUI import nominal_request, run_optimization, warm_start_compatible, worker
+from OptimizationGUI import (ComparisonCase, OptimizationApp, RECOVERY, nominal_request,
+                             run_optimization, warm_start_compatible, worker)
 from LV_Optimization_Type import LV_Optimization, _complete_initial_solution
 from LV_Type_scaled import DispesrionFactorsType
 
@@ -56,6 +57,37 @@ class WarmStartTests(unittest.TestCase):
             with patch('OptimizationGUI.run_optimization', return_value={'success': True}) as solve:
                 worker(path)
             self.assertIsNone(solve.call_args.kwargs['initial_solution'])
+
+    def test_gui_can_run_builtin_guess_without_discarding_case_results(self):
+        for builtin in (False, True):
+            with self.subTest(builtin=builtin), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory)
+                selected = ComparisonCase('Case 2', 'red', request=self.previous, result=self.solution)
+                other = ComparisonCase('Case 3', 'blue', result={'success': True, 'payload_mass': 123.})
+                app = Mock()
+                app.process = None
+                app.selected_case = 0
+                app.cases = [selected, other]
+                app.variables = {}
+                app.orbit_variables = {}
+                app.vehicles = {'test': 1}
+                app.vehicle.get.return_value = 'test'
+                app.recovery.get.return_value = next(key for key, value in RECOVERY.items() if value == 'ASDS')
+                app.capture_inputs.return_value = {'launch_site': self.request['launch_site']}
+                app._new_job_directory.return_value = path
+                with patch('OptimizationGUI.nominal_request', return_value=self.request), \
+                     patch('OptimizationGUI.subprocess.Popen'):
+                    OptimizationApp.run(app, use_builtin_guess=builtin)
+                self.addCleanup(app.log_stream.close)
+                self.assertEqual((path / 'initial_solution.pickle').exists(), not builtin)
+                self.assertEqual((path / 'initial_request.json').exists(), not builtin)
+                self.assertIs(selected.result, self.solution)
+                self.assertEqual(other.result['payload_mass'], 123.)
+                with patch('OptimizationGUI.run_optimization', return_value={'success': True}) as solve:
+                    worker(path)
+                self.assertEqual(solve.call_args.kwargs['initial_solution'], None if builtin else self.solution)
+                self.assertIn('built-in initial guess' if builtin else 'previous successful trajectory',
+                              app.append_log.call_args.args[0])
 
     def test_mesh_and_finite_values_are_checked_at_the_solver_boundary(self):
         model = LV_Optimization(DispesrionFactorsType())

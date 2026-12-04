@@ -7,6 +7,35 @@ from PlotLegends import set_vehicle_legend
 from Trajectory3D import second_burn_history, annotate_second_burn
 
 
+def launch_azimuth_degrees(solution):
+    """Optimized LaunchAz is stored in radians; retain its signed convention."""
+    return float(np.rad2deg(np.asarray(solution.get('LaunchAz', np.nan)).item()))
+
+
+def second_stage_propellant_remaining(solution, request=None):
+    """Estimated propellant after the modeled final burn and payload separation.
+
+    x3's final mass includes dry stage, payload, and remaining propellant before
+    the reserved final orbit-adjustment burn. Separation itself consumes no fuel
+    in this model. Use computed metadata, never the currently edited form.
+    """
+    if "propellant_mass_for_final_dv" not in solution:
+        return None
+    request = request or {}
+    model = VLType()
+    configuration = solution.get("configuration", request.get("configuration", 1))
+    model.ApplyVehicleConfiguration(configuration)
+    dispersion = solution.get("dispersion", request.get("dispersion", {}))
+    model.ApplyScenarioDispersionToLV(DispesrionFactorsType(**dispersion))
+    remaining = (float(np.asarray(solution["x3"])[6, -1])
+                 - float(solution["payload_mass"]) - model.SecondStage_EmptyMass
+                 - float(solution["propellant_mass_for_final_dv"]))
+    if not np.isfinite(remaining):
+        return None
+    # Avoid displaying negative zero from solver tolerances at 0.1 kg precision.
+    return 0.0 if abs(remaining) < 0.05 else remaining
+
+
 def vector_angle(velocity, thrust):
     denominator = np.linalg.norm(velocity, axis=0) * np.linalg.norm(thrust, axis=0)
     cosine = np.divide(np.sum(velocity * thrust, axis=0), denominator,

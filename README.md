@@ -6,7 +6,7 @@ flight, fairing separation, final orbit adjustment, and optional booster return.
 You can maximize payload, solve for a fixed payload, compare trajectories with
 flight telemetry, fit model parameters, and explore payload sensitivity.
 
-The desktop GUI supports three comparison cases, custom vehicle definitions,
+The desktop GUI supports four comparison cases, custom vehicle definitions,
 launch-site selection, flight-phase plots, and a 3D trajectory view. Built-in
 vehicle models include Falcon 9, Falcon 9 True, Starship, Starship V3, and New Glenn. Their
 parameters include engineering estimates; solver convergence and model fidelity
@@ -238,9 +238,8 @@ The tests use Python's standard `unittest` module. They exercise dynamics,
 serialization, telemetry, GUI logic, and solver setup without requiring a full
 converged optimization; display-dependent checks skip when no display is available.
 
-The current suite has two known failing checks: standalone result-file saving
-(currently disabled in the optimizer) and a 3D GUI test fixture missing sensitivity
-panel state. See [known verification limits](docs/USAGE.md#known-verification-limits).
+The checks include standalone result-file saving, GUI sensitivity state, and
+telemetry comparison exports. See [verification limits](docs/USAGE.md#known-verification-limits).
 
 - **No module named `tkinter`:** install Tk bindings for the Python interpreter
   used to create `.venv`. `python -m tkinter` opens a small window to check them.

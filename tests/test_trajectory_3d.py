@@ -29,6 +29,19 @@ def elliptic_case():
 
 
 class Trajectory3DTests(unittest.TestCase):
+    def test_more_than_three_cases_render_all_results(self):
+        solution, target = elliptic_case()
+        cases = [(solution, target, 'blue', f'Case {index + 1}') for index in range(4)]
+        figure = Figure(figsize=(12, 8), constrained_layout=True)
+        draw_trajectory_3d(figure, cases)
+        FigureCanvasAgg(figure).draw()
+        self.assertEqual(len(figure.axes), 8)
+        self.assertEqual(len(figure.axes[0].lines), 12)
+        for index, results in enumerate(figure.axes[4:]):
+            self.assertIn(f'Case {index + 1}', results.texts[0].get_text())
+        for upper, lower in zip(figure.axes[4:], figure.axes[5:]):
+            self.assertGreaterEqual(upper.get_position().y0, lower.get_position().y1)
+
     def test_ellipse_apsides_closure_and_inclination(self):
         solution, _ = elliptic_case()
         state = solution['x3'][:, -1]

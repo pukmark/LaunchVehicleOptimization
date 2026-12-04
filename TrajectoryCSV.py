@@ -7,7 +7,8 @@ import re
 import numpy as np
 import pandas as pd
 
-from IntegratedResults import second_stage_coast, return_controls
+from IntegratedResults import (second_stage_coast, return_controls, launch_azimuth_degrees,
+                               second_stage_propellant_remaining)
 from LV_Type_scaled import VLType, DispesrionFactorsType
 from TelemetryCSV import aerodynamic_loads, numerical_acceleration
 from TelemetryFrames import eci_to_ecef_velocity
@@ -45,6 +46,34 @@ def _frame(time, columns, prefix):
     return frame
 
 
+def _orbital_columns(state):
+    """Osculating ECI elements; an unbound trajectory has no finite apogee."""
+    position, velocity = state[:3], state[3:6]
+    radius = np.linalg.norm(position, axis=0)
+    momentum = np.cross(position.T, velocity.T).T
+    h = np.linalg.norm(momentum, axis=0)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        inclination = np.arccos(np.clip(momentum[2] / h, -1., 1.))
+        eccentricity = np.linalg.norm(
+            np.cross(velocity.T, momentum.T).T / VLType.mu - position / radius, axis=0)
+        parameter = h**2 / VLType.mu
+        perigee = parameter / (1. + eccentricity)
+        apogee = np.where(eccentricity < 1., parameter / (1. - eccentricity), np.nan)
+    return {'inclination_rad': inclination, 'apogee_radius_m': apogee,
+            'perigee_radius_m': perigee}
+
+
+def _orbital_display_units(columns):
+    """Add GUI units alongside the original radians and geocentric radii."""
+    if 'inclination_rad' in columns:
+        columns['inclination_deg'] = np.rad2deg(columns['inclination_rad'])
+    for apsis in ('apogee', 'perigee'):
+        key = f'{apsis}_radius_m'
+        if key in columns:
+            columns[f'{apsis}_altitude_km'] = (np.asarray(columns[key]) - VLType.R0) / 1000.
+    return columns
+
+
 def _state_columns(time, state, altitude, local, density):
     state = np.asarray(state, dtype=float)
     velocity = state[2:4] if local else state[3:6]
@@ -59,6 +88,7 @@ def _state_columns(time, state, altitude, local, density):
                    'velocity_eci_x_mps', 'velocity_eci_y_mps', 'velocity_eci_z_mps', 'mass_kg'))
     columns.update(zip(components, state))
     if not local:
+        columns.update(_orbital_display_units(_orbital_columns(state)))
         columns['speed_eci_mps'] = np.linalg.norm(velocity, axis=0)
         columns.update((f'velocity_ecef_{axis}_mps', value) for axis, value in zip('xyz', relative))
     loads = aerodynamic_loads(np.ravel(altitude), speed, density_factor=density)
@@ -93,6 +123,8 @@ def case_frames(name, solution, target=None):
             columns.update(zip(labels, controls))
             if number != 1:
                 columns['thrust_n'] = np.linalg.norm(controls, axis=0)
+        # Saved solver histories take precedence; convert those same values.
+        _orbital_display_units(columns)
         yield _frame(time, columns, f'{name}.{phase}')
 
     if all(key in solution for key in ('t1_vec', 't2_vec', 'x1', 'LaunchAz', 'payload_mass')):
@@ -121,7 +153,11 @@ def case_metadata(solution, target=None, request=None):
     """Describe saved run inputs, preferring result metadata over its request."""
     saved = dict(request or {})
     saved.update(solution)
-    columns = {'payload_mass_kg': float(saved.get('payload_mass', np.nan))}
+    remaining = second_stage_propellant_remaining(solution, request)
+    columns = {'payload_mass_kg': float(solution.get('payload_mass', np.nan)),
+               'launch_azimuth_rad': float(np.asarray(solution.get('LaunchAz', np.nan)).item()),
+               'launch_azimuth_deg': launch_azimuth_degrees(solution),
+               'second_stage_propellant_remaining_kg': remaining if remaining is not None else np.nan}
     configuration = saved.get('configuration')
     if configuration is not None:
         columns['launch_vehicle_name'] = vehicle_name(configuration)

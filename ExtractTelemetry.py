@@ -22,29 +22,32 @@ import pytesseract
 # VIDEO_URL = "https://x.com/i/broadcasts/1RKjpbVdykQJw"  # X (Twitter) O3b mPOWER
 # VIDEO_URL = "https://x.com/i/broadcasts/1AxRnawMpzVxl"  # X (Twitter) CRS-34
 # VIDEO_URL = "https://twitter.com/i/broadcasts/1zqKVdlVyaYJB"  # X (Twitter) COSMO-SkyMed FM3
-VIDEO_URL = "https://www.youtube.com/watch?v=6tyr0ld2ZB4&t=3231s"  # YouTube Sentinel-6B
+# VIDEO_URL = "https://www.youtube.com/watch?v=6tyr0ld2ZB4&t=3231s"  # YouTube Sentinel-6B
 
 # VIDEO_URL = "https://x.com/i/broadcasts/1yKAPwdemygxb"  # X (Twitter) Starlink 424
 OUTPUT_DIR = Path("falcon9_telemetry")
-VIDEO_FILENAME = OUTPUT_DIR / "falcon9_Sentinel-6B.mp4"
+VIDEO_FILENAME = OUTPUT_DIR / "falcon9_Starlink_LEO.mp4"
 
 # How many frames per second to sample (effective)
 SAMPLE_FPS = 1.0  # samples per second
+# Optional zero-based frame index to bypass the interactive zero-time picker.
+# None shows frames from START_TIME_SEC - 0.5 until you select 00:00:00.
+FIRST_FRAME = None
 
 # Optional: download and process from this broadcast timestamp (seconds).
 # Set to None to process from the beginning.
-START_TIME_SEC = 53*60+49  # skip the prelaunch portion of this broadcast
+START_TIME_SEC = 10*60+2  # skip the prelaunch portion of this broadcast
 # Optional: download and process through this broadcast timestamp (seconds).
 # Set to None to process through the end.
-END_TIME_SEC = START_TIME_SEC + 9*60+14
-START_SEP_SEC = START_TIME_SEC + 2*60+18  # video time ending stage 1; stage 2/booster start here
+END_TIME_SEC = START_TIME_SEC + 8*60+46
+START_SEP_SEC = START_TIME_SEC + 2*60+31  # video time ending stage 1; stage 2/booster start here
 # Original video time when the broadcast switches to stage two after landing.
 # Set this per broadcast, or pass --landing / --phase3-start. None disables it.
-START_PHASE3_SEC = START_TIME_SEC + 18*60+42 #
+START_PHASE3_SEC = START_TIME_SEC + 8*60+32 #
 
 # EXP: expendable; ASDS: drone ship; RTLS: return to launch site.
 # EXP broadcasts have no booster telemetry after separation.
-RECOVERY_MODE = "RTLS"
+RECOVERY_MODE = "ASDS"
 RECOVERY_MODES = ("EXP", "ASDS", "RTLS")
 
 # Coordinates measured on a 3840x2160 frame, scaled to the input resolution.
@@ -291,6 +294,59 @@ def show_sample_frame(start_time_sec=None, *, video_path=None, separation_sec=ST
         cv2.waitKey(0)
     finally:
         cv2.destroyAllWindows()
+
+
+def choose_zero_frame(video_path, start_time_sec, *, video_time_offset=0.):
+    """Step forward from half a second before the start and select time zero.
+
+    Times are local to the video. Return its exact zero-based frame index, or
+    None when cancelled. A previously trimmed clip starts at its first frame
+    if it does not contain the requested half-second lead-in.
+    """
+    cap = cv2.VideoCapture(str(video_path))
+    window = "Choose 00:00:00 frame"
+    window_open = False
+    try:
+        if not cap.isOpened():
+            raise RuntimeError(f"Could not open video: {video_path}")
+        fps = cap.get(cv2.CAP_PROP_FPS)
+        if not np.isfinite(fps) or fps <= 0:
+            raise ValueError(f"Video reports an invalid FPS: {fps}")
+        frame_idx = int(np.ceil(max(0., start_time_sec - 0.5) * fps))
+        if not cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx):
+            raise RuntimeError("Could not seek to the first frame for time-zero selection.")
+        cv2.namedWindow(window, cv2.WINDOW_AUTOSIZE)
+        window_open = True
+        print("[INFO] Choose time zero: N/Space = next frame; Enter = select; Q/Esc = cancel.")
+        while True:
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                raise RuntimeError("Reached the end of the video before a time-zero frame was selected.")
+            height, width = frame.shape[:2]
+            scale = min(PREVIEW_MAX_WIDTH / width, PREVIEW_MAX_HEIGHT / height, 1.)
+            if scale < 1:
+                frame = cv2.resize(frame, (round(width * scale), round(height * scale)),
+                                   interpolation=cv2.INTER_AREA)
+            label = f"Frame {frame_idx} | broadcast {frame_idx / fps + video_time_offset:.3f}s"
+            cv2.putText(frame, label, (15, 30), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.65, (0, 255, 255), 2)
+            cv2.putText(frame, "N/Space: next | Enter: set 00:00:00 | Q/Esc: cancel",
+                        (15, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
+            cv2.imshow(window, frame)
+            while True:
+                key = cv2.waitKey(50) & 0xFF
+                if key in (13, 10):
+                    print(f"[INFO] Selected frame {frame_idx} as 00:00:00.")
+                    return frame_idx
+                if key in (27, ord('q'), ord('Q')) or cv2.getWindowProperty(window, cv2.WND_PROP_VISIBLE) < 1:
+                    return None
+                if key in (ord('n'), ord('N'), ord(' ')):
+                    break
+            frame_idx += 1
+    finally:
+        cap.release()
+        if window_open:
+            cv2.destroyWindow(window)
 
 
 def preprocess_roi(roi_img, invert=False, use_otsu=False):
@@ -773,7 +829,8 @@ def clean_telemetry_rows(rows):
 def extract_telemetry_to_csv(start_time_sec=None, end_time_sec=None, *,
                              video_path=None, output_dir=None, sample_fps=None,
                              separation_sec=START_SEP_SEC, debug=None, save_raw=False,
-                             recovery_mode=None, video_time_offset=0., landing_sec=START_PHASE3_SEC):
+                             recovery_mode=None, video_time_offset=0., landing_sec=START_PHASE3_SEC,
+                             first_frame=None):
     """Extract an inclusive video segment into three numbered phase groups.
 
     Sample times are anchored to the requested start frame without accumulating
@@ -788,6 +845,9 @@ def extract_telemetry_to_csv(start_time_sec=None, end_time_sec=None, *,
     EXP skips booster gauges after separation, leaving phase-three values blank.
     Start/end seek within the local file. video_time_offset restores a downloaded
     clip's broadcast timestamps for phase routing, sanity checks and CSV output.
+    first_frame overrides the start time with a zero-based local frame index.
+    The first sample's time_str_primary is 00:00:00, with exactly one second
+    added per extracted sample, independent of timer OCR and sampling rate.
     """
     recovery_mode = normalize_recovery_mode(recovery_mode)
     validate_phase_times(separation_sec, landing_sec)
@@ -798,11 +858,15 @@ def extract_telemetry_to_csv(start_time_sec=None, end_time_sec=None, *,
     start_time_sec = 0.0 if start_time_sec is None else start_time_sec
     if not np.isfinite(sample_fps) or sample_fps <= 0:
         raise ValueError("Sample FPS must be finite and greater than zero.")
+    if first_frame is not None and (isinstance(first_frame, bool)
+                                    or not isinstance(first_frame, (int, np.integer))
+                                    or first_frame < 0):
+        raise ValueError("First frame must be a nonnegative integer (zero-based).")
     for label, value in (("Start", start_time_sec), ("End", end_time_sec),
                          ("Separation", separation_sec), ("Video offset", video_time_offset)):
         if value is not None and (not np.isfinite(value) or value < 0):
             raise ValueError(f"{label} time must be finite and nonnegative.")
-    if end_time_sec is not None and end_time_sec < start_time_sec:
+    if first_frame is None and end_time_sec is not None and end_time_sec < start_time_sec:
         raise ValueError("End time is before start time.")
 
     cap = cv2.VideoCapture(str(video_path))
@@ -818,8 +882,10 @@ def extract_telemetry_to_csv(start_time_sec=None, end_time_sec=None, *,
         count = cap.get(cv2.CAP_PROP_FRAME_COUNT)
         total_frames = int(count) if np.isfinite(count) and count > 0 else None
         # Start on the first frame at or after the requested timestamp.
-        start_frame = int(np.ceil(start_time_sec * fps))
+        start_frame = int(np.ceil(start_time_sec * fps)) if first_frame is None else int(first_frame)
         end_frame = int(np.floor(end_time_sec * fps)) if end_time_sec is not None else None
+        if end_frame is not None and end_frame < start_frame:
+            raise ValueError("End time is before the first frame.")
         if total_frames is not None:
             if start_frame >= total_frames:
                 raise ValueError("Start time is beyond the end of the video.")
@@ -829,6 +895,7 @@ def extract_telemetry_to_csv(start_time_sec=None, end_time_sec=None, *,
         effective_fps = min(sample_fps, fps)
         print(f"[INFO] Video FPS: {fps:.3f}; sampling at {effective_fps:.3f} Hz")
         print(f"[INFO] Recovery mode: {recovery_mode}")
+        print(f"[INFO] First frame: {start_frame} = 00:00:00; timetags advance 1 s per sample")
         frame_idx = next_sample = start_frame
         sample_idx = 0
         while end_frame is None or frame_idx <= end_frame:
@@ -844,23 +911,31 @@ def extract_telemetry_to_csv(start_time_sec=None, end_time_sec=None, *,
                                             landing_sec=landing_sec)
                 roi_images, roi_texts, parsed_data = {}, {}, {}
                 for name, roi in current_rois.items():
+                    if name == "time":
+                        continue  # Timetags are generated from the sample index.
                     y1, x1 = roi["yx1"]
                     y2, x2 = roi["yx2"]
                     roi_img = frame[y1:y2, x1:x2]
                     roi_images[name] = roi_img
-                    text = (ocr_time_robust(roi_img) if name == "time"
-                            else ocr_gauge_robust(roi_img, origin=name))
+                    text = ocr_gauge_robust(roi_img, origin=name)
                     roi_texts[name] = text
                     parsed_data[name] = parse_telemetry_text(text, origin=name)
+                hours, remainder = divmod(sample_idx, 3600)
+                minutes, seconds = divmod(remainder, 60)
+                timetag = f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+                parsed_data["time"] = {"time_str": timetag}
                 # Show the paused sample/crops before any terminal prompt.
                 stop_requested = debug and show_debug(
                     frame, roi_images, roi_texts, parsed_data, frame_idx, current_rois)
                 fallback_texts = {}
-                validate_telemetry_sample(parsed_data, roi_texts, time_sec, frame_idx, history,
+                # Only OCR gauges need validation; the generated clock is exact.
+                gauge_data = {name: data for name, data in parsed_data.items() if name != "time"}
+                validate_telemetry_sample(gauge_data, roi_texts, time_sec, frame_idx, history,
                                           roi_images=roi_images, fallback_ocr=fallback_ocr,
                                           fallback_texts=fallback_texts)
+                parsed_data.update(gauge_data)
                 row = {"frame_idx": frame_idx, "t_video_sec": time_sec,
-                       "time_str_primary": parsed_data.get("time", {}).get("time_str")}
+                       "time_str_primary": timetag}
                 row.update(phase_metrics(parsed_data, time_sec, separation_sec, recovery_mode,
                                          landing_sec=landing_sec))
                 summary = ", ".join(
@@ -969,6 +1044,8 @@ def main(argv=None):
     parser.add_argument("--output-dir", type=Path, default=OUTPUT_DIR)
     parser.add_argument("--start", "--t1", type=float, default=START_TIME_SEC, help="Original broadcast start time in seconds")
     parser.add_argument("--end", "--t2", type=float, default=END_TIME_SEC, help="Original broadcast end time in seconds")
+    parser.add_argument("--first-frame", type=int, default=FIRST_FRAME,
+                        help="Zero-based local video frame assigned 00:00:00; overrides --start for extraction")
     parser.add_argument("--separation", type=float, default=START_SEP_SEC,
                         help="Video time ending stage 1 and starting upper-stage/booster columns")
     parser.add_argument("--landing", "--phase3-start", type=float, default=START_PHASE3_SEC,
@@ -983,25 +1060,48 @@ def main(argv=None):
     parser.add_argument("--no-plot", default=True, action="store_true", help="Skip plotting for headless runs")
     args = parser.parse_args(argv)
     validate_phase_times(args.separation, args.landing)
-    if args.video is None:
-        offset = download_video(args.start, args.end)
-        video_path = Path(VIDEO_FILENAME)
+    video_path = Path(VIDEO_FILENAME) if args.video is None else args.video
+    if args.video is None and not video_path.is_file():
+        download_start = args.start
+        if args.first_frame is None and not args.preview and args.start is not None:
+            download_start = max(0., args.start - 0.5)
+        offset = download_video(download_start, args.end)
     else:
-        video_path = args.video
+        print(f"[INFO] Using existing local video: {video_path}")
         info = video_clip_info(video_path)
         offset = float(info['start']) if info else 0.
     start = (0. if args.start is None else args.start) - offset
     end = None if args.end is None else args.end - offset
+    if args.first_frame is not None:
+        start = 0.  # The local frame index takes precedence over --start.
     if start < 0:
         raise ValueError(f"Requested start is before the beginning of this clip ({offset:g} s).")
+    if args.first_frame is not None:
+        if args.first_frame < 0:
+            raise ValueError("First frame must be nonnegative (zero-based).")
+        if args.preview:
+            cap = cv2.VideoCapture(str(video_path))
+            try:
+                fps = cap.get(cv2.CAP_PROP_FPS)
+                if not cap.isOpened() or not np.isfinite(fps) or fps <= 0:
+                    raise ValueError("Could not read video FPS for first-frame preview.")
+                start = args.first_frame / fps
+            finally:
+                cap.release()
     if args.preview:
         show_sample_frame(start, video_path=video_path, separation_sec=args.separation,
                           recovery_mode=args.recovery_mode, video_time_offset=offset, landing_sec=args.landing)
         return
+    if args.first_frame is None:
+        args.first_frame = choose_zero_frame(video_path, start, video_time_offset=offset)
+        if args.first_frame is None:
+            print("[INFO] Time-zero selection cancelled; extraction skipped.")
+            return
     df = extract_telemetry_to_csv(start, end, video_path=video_path,
                                   output_dir=args.output_dir, sample_fps=args.sample_fps,
                                   separation_sec=args.separation, debug=args.debug, save_raw=args.save_raw,
-                                  recovery_mode=args.recovery_mode, video_time_offset=offset, landing_sec=args.landing)
+                                  recovery_mode=args.recovery_mode, video_time_offset=offset, landing_sec=args.landing,
+                                  first_frame=args.first_frame)
     if not args.no_plot:
         plot_extracted_data(df, output_dir=args.output_dir)
 
