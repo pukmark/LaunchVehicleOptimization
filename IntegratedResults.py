@@ -96,7 +96,9 @@ def return_controls(solution, model):
         interval(solution['dt4_boostback'], np.linalg.norm(thrust) / (model.FirstStage_Vac_Thrust / 3.),
                  vector_angle(velocity, np.broadcast_to(thrust[:, None], velocity.shape)))
     interval(solution['dt4_ballistic'], 0., np.nan)
-    interval(solution['dt4_reentry'], float(solution['u4_reentry']) / (model.FirstStage_SL_Thrust / 3.), np.nan)
+    reentry = np.asarray(solution.get('u4_reentry_profile', solution['u4_reentry']), dtype=float).ravel()
+    for thrust in reentry:  # piecewise-constant reentry throttle (older results: one value)
+        interval(float(solution['dt4_reentry']) / reentry.size, thrust / (model.FirstStage_SL_Thrust / 3.), np.nan)
     interval(solution['dt4_before_landing'], 0., np.nan)
     landing = np.asarray(solution['u4_landing']).ravel() / (model.FirstStage_SL_Thrust / 3.)
     landing_time = start + np.arange(len(landing) + 1) * float(solution['dt4_landing'])

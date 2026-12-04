@@ -60,7 +60,8 @@ class SensitivityCSVTests(unittest.TestCase):
         bundle = json.loads(records[0]['report_json'])
         self.assertEqual(bundle, report)
         snapshot = bundle['runs'][0]['reproducibility']
-        self.assertEqual(snapshot['initial_solution']['x1'], initial['x1'].tolist())
+        # The sampled baseline is re-solved from the built-in guess (no warm start).
+        self.assertIsNone(snapshot['initial_solution'])
         self.assertIn('LV_Optimization_Type.py', snapshot['source_sha256'])
         self.assertEqual(snapshot['baseline_solution']['x1'], np.ones((5, 3)).tolist())
         self.assertTrue(all(not row['report_json'] for row in records[1:]))

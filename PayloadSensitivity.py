@@ -8,7 +8,8 @@ import pickle
 
 import numpy as np
 
-from DispersionFit import MULTIPLIERS, _validate_request, _solve_candidate, _atomic_json
+from DispersionFit import (MULTIPLIERS, MULTISTART_SEEDS, _validate_request, _solve_candidate,
+                           _atomic_json, solve_multistart)
 from LV_Type_scaled import DispesrionFactorsType, VLType
 from VehicleDefinitions import VEHICLE_PARAMETERS, validate_vehicle_definition, vehicle_name
 from SensitivityCSV import run_snapshot, warm_start_snapshot
@@ -21,8 +22,9 @@ LAUNCH_UNITS = dict(zip(LAUNCH_PARAMETERS, ('Pa', 'Pa', 'Pa', 'm', 'm/s²')))
 
 
 def _solve_nominal(request, init_guess=None):
-    """Enable derivatives for nominal solves; sampled/fitting solves skip them."""
-    return _solve_candidate(request, init_guess=init_guess, compute_sensitivities=True)
+    """Best-of-several nominal solve with derivatives; sampled/fitting solves skip them."""
+    seeds = ((init_guess,) if isinstance(init_guess, dict) else ()) + MULTISTART_SEEDS
+    return solve_multistart(request, seeds, compute_sensitivities=True, solve=_solve_candidate)
 
 
 def parameter_values(request):
@@ -214,9 +216,9 @@ def compute_sampled_sensitivities(base_request, steps, *, solve=None, initial_so
     def stopped():
         return cancel_callback is not None and cancel_callback()
 
-    def evaluate(candidate, guess):
+    def evaluate(candidate, guess, solver=None):
         try:
-            solution = solve(deepcopy(candidate), init_guess=deepcopy(guess))
+            solution = (solver or solve)(deepcopy(candidate), init_guess=deepcopy(guess))
             if not solution.get('success'):
                 return None, None, str(solution.get('return_status', 'Solver did not converge'))
             payload = float(np.asarray(solution['payload_mass']).item())
@@ -235,8 +237,13 @@ def compute_sampled_sensitivities(base_request, steps, *, solve=None, initial_so
     guess = None  # Recompute the nominal case from the built-in initial guess.
     report['reproducibility'] = run_snapshot(solver_request, guess, custom_solver=custom_solver)
     report['solver_request'] = deepcopy(solver_request)
-    baseline, payload, error = evaluate(solver_request, guess)
+    # The baseline is the best of several seeds, so the perturbed solves (warm
+    # started from it) and the analytic derivatives share one local optimum.
+    baseline_solver = None if custom_solver else (lambda candidate, init_guess=None: solve_multistart(candidate, solve=_solve_candidate))
+    baseline, payload, error = evaluate(solver_request, guess, baseline_solver)
     report['baseline'] = dict(payload=payload, error=error)
+    if baseline is not None and 'multistart' in baseline:
+        report['baseline']['multistart'] = baseline['multistart']
     if baseline is not None:
         report['reproducibility']['baseline_solution'] = warm_start_snapshot(baseline)
     if error:

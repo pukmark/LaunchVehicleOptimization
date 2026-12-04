@@ -101,7 +101,8 @@ class LV_plot():
             x4_0 = x[i0:i0+self.rocket_return.nx]; i0 += self.rocket_return.nx
             x4_before_reentry = x[i0:i0+self.rocket_return.nx]; i0+=self.rocket_return.nx
             x4_after_reentryburn = x[i0:i0+self.rocket_return.nx]; i0+=self.rocket_return.nx
-            u4_reentry = x[i0:i0+self.rocket_return.nu]; i0+=self.rocket_return.nu
+            n_reentry = self.rocket_return.nu * self.rocket_return.REENTRY_INTERVALS
+            u4_reentry = np.ravel(x[i0:i0+n_reentry]); i0+=n_reentry
             x4_before_landing = x[i0:i0+self.rocket_return.nx]; i0+=self.rocket_return.nx
             x4_landing = x[i0:i0+self.rocket_return.nx*(self.rocket_return.N+1)].reshape(self.rocket_return.N+1, self.rocket_return.nx); i0+=self.rocket_return.nx*(self.rocket_return.N+1)
             u4_landing = x[i0:i0+self.rocket_return.nu*self.rocket_return.N].reshape(self.rocket_return.N, self.rocket_return.nu); i0+=self.rocket_return.nu*self.rocket_return.N
@@ -152,7 +153,8 @@ class LV_plot():
                 i += 1
             for k in range(N4):
                 t4_vec[i+1] = t4_vec[i] + dt4_reentry/N4
-                x4p[i+1,:] = self.rocket_return.unscale_x(self.rocket_return.dynamics_kp1(self.rocket_return.scale_x(x4p[i,:]), u4_reentry, self.rocket_return.scale_t(dt4_reentry/N4))).full().flatten()
+                u4_reentry_k = u4_reentry[min(k * u4_reentry.size // N4, u4_reentry.size - 1)]
+                x4p[i+1,:] = self.rocket_return.unscale_x(self.rocket_return.dynamics_kp1(self.rocket_return.scale_x(x4p[i,:]), u4_reentry_k, self.rocket_return.scale_t(dt4_reentry/N4))).full().flatten()
                 i += 1
             for k in range(N4):
                 t4_vec[i+1] = t4_vec[i] + dt4_before_landing/N4
@@ -213,7 +215,8 @@ class LV_plot():
         self.plot_u[1].set_data(t2_vec[:-1], np.linalg.norm(u2, axis=1))
         if self.rocket_return is not None:
             self.plot_u[3].set_data(t4_landing[:-1], u4_landing)
-            self.plot_u[4].set_data([t4_reentry, t4_reentry+dt4_reentry], [u4_reentry, u4_reentry])
+            edges = t4_reentry + dt4_reentry * np.arange(u4_reentry.size + 1) / u4_reentry.size
+            self.plot_u[4].set_data(np.repeat(edges, 2)[1:-1], np.repeat(u4_reentry, 2))
         self.plot_u[5].set_data(t1_vec[:-1], u1[:,1])
 
         self.plot_mass[0].set_data(t1_vec, x1p[:,4]/1000)

@@ -131,7 +131,7 @@ def _solve_candidate(request, init_guess=None, ipopt_options=None, *, compute_se
     dispersion = _validate_request(request)
     model = LV_Optimization(dispersion, request['configuration'],
                             launch_site=parse_launch_site(request.get('launch_site')))
-    if init_guess is not None:
+    if isinstance(init_guess, dict):  # numeric values are built-in guess seeds
         previous_configuration = init_guess.get('configuration', request['configuration'])
         # Physical fits change custom values, but retain the same state/control layout.
         same_configuration = (previous_configuration == request['configuration']
@@ -150,6 +150,55 @@ def _solve_candidate(request, init_guess=None, ipopt_options=None, *, compute_se
         payload_mass_predefined=request['payload_mass_predefined'], init_guess=init_guess,
         Plot_interm=False, print_ipopt=False, output_dir=None, ipopt_options=ipopt_options,
         compute_sensitivities=compute_sensitivities)
+
+
+# Built-in initial-guess seeds tried by solve_multistart.
+MULTISTART_SEEDS = (0.35, 0.5, 0.65, 0.8)
+
+
+def _finite_scalar(value):
+    try:
+        return float(np.asarray(value, dtype=float).item())
+    except (TypeError, ValueError):
+        return float('nan')
+
+
+def solve_multistart(request, seeds=MULTISTART_SEEDS, ipopt_options=None, *,
+                     compute_sensitivities=False, solve=None):
+    """Solve from several initial guesses and keep the best converged solution.
+
+    Recovery cases have distinct local optima (for example two reentry-burn
+    sizes about 100 kg of payload apart), and a single seed can land in either.
+    Each seed is a built-in guess parameter or a previous solution (dict).
+    Sensitivities are computed once, by re-solving warm-started from the best
+    solution, so they belong to the reported optimum. The per-seed outcomes
+    are stored in solution['multistart'].
+    """
+    solve = solve or _solve_candidate
+    runs, best, best_objective = [], None, np.inf
+    for seed in seeds:
+        label = 'warm start' if isinstance(seed, dict) else float(seed)
+        try:
+            solution = solve(request, init_guess=deepcopy(seed), ipopt_options=ipopt_options)
+        except Exception as exc:
+            runs.append(dict(seed=label, success=False, error=str(exc)))
+            continue
+        success = bool(solution.get('success'))
+        objective = _finite_scalar(solution.get('objective'))
+        runs.append(dict(seed=label, success=success, objective=objective,
+                         payload=_finite_scalar(solution.get('payload_mass')),
+                         iterations=None if solution.get('iter_count') is None else int(solution['iter_count'])))
+        if success and (best is None or np.isfinite(objective) and objective < best_objective):
+            best, best_objective = solution, objective if np.isfinite(objective) else np.inf
+    if best is None:
+        raise ValueError('No initial guess converged: ' + '; '.join(
+            f"{run['seed']}: {run.get('error', 'not converged')}" for run in runs))
+    if compute_sensitivities:
+        best = solve(request, init_guess=best, ipopt_options=ipopt_options, compute_sensitivities=True)
+    converged = [run['objective'] for run in runs if run['success'] and np.isfinite(run['objective'])]
+    best['multistart'] = dict(runs=runs, objective_spread=float(max(converged) - min(converged))
+                              if converged else None)
+    return best
 
 
 def simulation_channels(solution, phase):

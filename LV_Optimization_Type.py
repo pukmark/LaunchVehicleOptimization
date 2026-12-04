@@ -163,6 +163,12 @@ def _complete_initial_solution(model, solution, recovery):
             value = np.asarray(solution[name], dtype=float)
             if value.size != 1 or not np.isfinite(value).all() or name in positive and value.item() <= 0:
                 return False
+        if recovery != 'EXP' and 'u4_reentry_profile' in solution:
+            # Older results store one constant reentry throttle; both are accepted.
+            profile = np.asarray(solution['u4_reentry_profile'], dtype=float).reshape(-1)
+            if (profile.size not in (1, model.rocket_return.REENTRY_INTERVALS)
+                    or not np.isfinite(profile).all() or (profile <= 0).any()):
+                return False
     except (KeyError, TypeError, ValueError):
         return False
     return True
@@ -208,6 +214,18 @@ def _fit_recovery_guess(model, boostback_model, initial_state, seed, strategy,
             state = model.scale_x(boostback_model.unscale_x(candidate['boostback_state']))
         candidate['before_reentry'] = model.dynamics_kp1_M50(
             state, 0., candidate['ballistic_time'] / model.scaleT)
+        # least_squares sees the reentry-altitude bound only as a soft residual,
+        # but candidates below it are discarded. Shorten the coast onto the bound
+        # (1 m margin) so every trial point is admissible.
+        for _ in range(8):
+            physical = np.asarray(model.unscale_x(candidate['before_reentry'])).reshape(-1)
+            shortfall = reentry_altitude_min + 1. - float(model.local_to_alt(physical))
+            if shortfall <= 0.:
+                break
+            descent_rate = max(-float(physical[3]), 1.)  # m/s, positive downward
+            candidate['ballistic_time'] = max(1., candidate['ballistic_time'] - shortfall / descent_rate)
+            candidate['before_reentry'] = model.dynamics_kp1_M50(
+                state, 0., candidate['ballistic_time'] / model.scaleT)
         candidate['after_reentry'] = model.dynamics_kp1_M20(
             candidate['before_reentry'], candidate['reentry_thrust'], candidate['reentry_time'] / model.scaleT)
         candidate['before_landing'] = model.dynamics_kp1_M20(
@@ -248,7 +266,7 @@ def _fit_recovery_guess(model, boostback_model, initial_state, seed, strategy,
         return objective(full)
     if free.any():
         least_squares(reduced_objective, initial[free], bounds=(lower[free], upper[free]),
-                      x_scale=scales[free], max_nfev=60, ftol=1e-5, xtol=1e-5, gtol=1e-5)
+                      x_scale=scales[free], max_nfev=150, ftol=1e-5, xtol=1e-5, gtol=1e-5)
     if best.candidate is None:
         raise ValueError('Recovery initial guess could not generate a complete finite trajectory.')
     return best.candidate
@@ -687,18 +705,18 @@ class LV_Optimization(VLType):
             return self.eci.specific_acc_p(state, control, second_stage_thrust)
 
         def return_step(state, control, step, substeps):
+            # Any substep count is honoured (previously only 1, 20 and 50 were;
+            # other values silently fell back to a single RK4 step).
             if not lifted.active:
                 if substeps == 50:
                     return self.rocket_return.dynamics_kp1_M50(state, control, step)
                 if substeps == 20:
                     return self.rocket_return.dynamics_kp1_M20(state, control, step)
-                return self.rocket_return.dynamics_kp1(state, control, step)
+                if substeps == 1:
+                    return self.rocket_return.dynamics_kp1(state, control, step)
+                return self.rocket_return.dynamics_kp1_Mn_p(substeps)(state, control, step, ca.DM.ones(3))
             parameters = lifted.return_parameters()
-            if substeps == 50:
-                return self.rocket_return.dynamics_kp1_M50_p(state, control, step, parameters)
-            if substeps == 20:
-                return self.rocket_return.dynamics_kp1_M20_p(state, control, step, parameters)
-            return self.rocket_return.dynamics_kp1_p(state, control, step, parameters)
+            return self.rocket_return.dynamics_kp1_Mn_p(substeps)(state, control, step, parameters)
 
         def return_pressure(state):
             if not lifted.active:
@@ -864,7 +882,8 @@ class LV_Optimization(VLType):
             x4_0 = opti.variable(self.rocket_return.nx, 1) # [x, z, vx, vz, m]
             x4_before_reentry = opti.variable(self.rocket_return.nx, 1) # [x, z, vx, vz, m]
             x4_after_reentryburn = opti.variable(self.rocket_return.nx, 1) # [x, z, vx, vz, m]
-            u4_reentry = opti.variable(self.rocket_return.nu, 1) # [T_factor]
+            reentry_intervals = self.rocket_return.REENTRY_INTERVALS
+            u4_reentry = opti.variable(self.rocket_return.nu, reentry_intervals) # [T_factor] per reentry interval
             x4_before_landing = opti.variable(self.rocket_return.nx, 1) # [x, z, vx, vz, m]
             x4_landing = opti.variable(self.rocket_return.nx, self.rocket_return.N+1) # [x, z, vx, vz, m]
             u4_landing = opti.variable(self.rocket_return.nu, self.rocket_return.N) # [T_factor]
@@ -917,23 +936,23 @@ class LV_Optimization(VLType):
                             reentry_altitude_min, 'm')
 
             # rentry burn
-            diagnostics.add(reentry, 'Dynamics',
-                            x4_after_reentryburn == return_step(x4_before_reentry, u4_reentry, dt4_reentry, 20),
-                            self.rocket_return.scaleX, local_units, local_components)
-            ### set the thrust constraints
-            diagnostics.add(reentry, 'Thrust factor upper bound', u4_reentry[0] <= reentry_thrust_max)
-            diagnostics.add(reentry, 'Thrust factor lower bound', u4_reentry[0] >= self.rocket_return.FirstStage_MinThrust_Factor)
-            N_reentry_constraints = 5
+            # Piecewise-constant throttle on equal intervals (20 RK4 substeps in
+            # total, as for a constant burn). Loads are checked at each interval end.
             x4_reentry_intren = x4_before_reentry
-            for i in range(N_reentry_constraints):
-                x4_reentry_intren = return_step(x4_reentry_intren, u4_reentry,
-                                                dt4_reentry/N_reentry_constraints, 20//N_reentry_constraints)
-                diagnostics.add(reentry, f'Dynamic pressure reentry sample={i+1}/{N_reentry_constraints}',
+            for i in range(reentry_intervals):
+                diagnostics.add(reentry, f'Thrust factor upper bound j={i}', u4_reentry[0, i] <= reentry_thrust_max)
+                diagnostics.add(reentry, f'Thrust factor lower bound j={i}',
+                                u4_reentry[0, i] >= self.rocket_return.FirstStage_MinThrust_Factor)
+                x4_reentry_intren = return_step(x4_reentry_intren, u4_reentry[:, i],
+                                                dt4_reentry/reentry_intervals, 20//reentry_intervals)
+                diagnostics.add(reentry, f'Dynamic pressure reentry sample={i+1}/{reentry_intervals}',
                                 return_pressure(x4_reentry_intren)/return_q_limit <= 1.0,
                                 self.rocket_return.Booster_MaxDynamicPressure / 1000., 'kPa')
-                diagnostics.add(reentry, f'Heat flux reentry sample={i+1}/{N_reentry_constraints}',
+                diagnostics.add(reentry, f'Heat flux reentry sample={i+1}/{reentry_intervals}',
                                 return_heat(x4_reentry_intren)/self.rocket_return.Booster_MaxHeatFlux <= 1.0,
                                 self.rocket_return.Booster_MaxHeatFlux / 1000., 'kW/m²')
+            diagnostics.add(reentry, 'Dynamics', x4_after_reentryburn == x4_reentry_intren,
+                            self.rocket_return.scaleX, local_units, local_components)
             ### After Reentry, before landing burn (ballistic)
             diagnostics.add(coast, 'Dynamics',
                             x4_before_landing == return_step(x4_after_reentryburn, 0, dt4_before_landing, 20),
@@ -1345,7 +1364,7 @@ class LV_Optimization(VLType):
 
             opti.set_initial(dt4_reentry, dt4_reentry_guess)
             opti.set_initial(x4_after_reentryburn, x4_after_reentry_guess)
-            opti.set_initial(u4_reentry, u4_reentry_guess)
+            opti.set_initial(u4_reentry, np.full((self.rocket_return.nu, reentry_intervals), float(u4_reentry_guess)))
 
             # after reentry burn before landing burn
             iter = 0
@@ -1451,7 +1470,7 @@ class LV_Optimization(VLType):
                 values = [return_model.scale_x(x4_0_guess),
                           candidate['ballistic_time'] / self.rocket_return.scaleT,
                           candidate['reentry_time'] / self.rocket_return.scaleT,
-                          candidate['reentry_thrust'],
+                          np.full(reentry_intervals, candidate['reentry_thrust']),
                           candidate['coast_time'] / self.rocket_return.scaleT,
                           candidate['landing_time'] / self.rocket_return.N / self.rocket_return.scaleT,
                           candidate['before_reentry'], candidate['after_reentry'],
@@ -1483,7 +1502,8 @@ class LV_Optimization(VLType):
                 reentry_altitude_min=reentry_altitude_min)
             opti.set_initial(dt4_ballistic, recovery_guess['ballistic_time'] / self.rocket_return.scaleT)
             opti.set_initial(dt4_reentry, recovery_guess['reentry_time'] / self.rocket_return.scaleT)
-            opti.set_initial(u4_reentry, recovery_guess['reentry_thrust'])
+            opti.set_initial(u4_reentry, np.full((self.rocket_return.nu, reentry_intervals),
+                                                 float(recovery_guess['reentry_thrust'])))
             opti.set_initial(dt4_before_landing, recovery_guess['coast_time'] / self.rocket_return.scaleT)
             opti.set_initial(dt4_landing, recovery_guess['landing_time'] / self.rocket_return.N / self.rocket_return.scaleT)
             opti.set_initial(x4_before_reentry, recovery_guess['before_reentry'])
@@ -1524,7 +1544,13 @@ class LV_Optimization(VLType):
                 opti.set_initial(dt4_landing, init_guess['dt4_landing']/self.rocket_return.scaleT)
                 opti.set_initial(x4_before_reentry, self.rocket_return.scale_x(init_guess['x4_before_reentry']))
                 opti.set_initial(x4_after_reentryburn, self.rocket_return.scale_x(init_guess['x4_after_reentryburn']))
-                opti.set_initial(u4_reentry, self.rocket_return.scale_u(np.asarray(init_guess['u4_reentry']).reshape(-1)))
+                constant = float(np.asarray(init_guess['u4_reentry'], dtype=float).reshape(-1).mean())
+                profile = np.asarray(init_guess.get('u4_reentry_profile', constant), dtype=float).reshape(-1)
+                # Use the stored profile only if it matches the (possibly edited)
+                # equivalent constant; older results have no profile at all.
+                if profile.size != reentry_intervals or not np.isclose(profile.mean(), constant, rtol=1e-12, atol=0.):
+                    profile = np.full(reentry_intervals, constant)
+                opti.set_initial(u4_reentry, (profile / self.rocket_return.scaleU[0]).reshape(1, -1))
                 opti.set_initial(x4_before_landing, self.rocket_return.scale_x(init_guess['x4_before_landing']))
                 for k in range(init_guess['x4_landing'].shape[1]):
                     opti.set_initial(x4_landing[:,k], self.rocket_return.scale_x(init_guess['x4_landing'][:,k]))
@@ -1667,7 +1693,8 @@ class LV_Optimization(VLType):
             dt4_landing_sol = dt4_landing_scaled_sol * self.rocket_return.scaleT
             x4_before_reentry_sol = self.rocket_return.unscale_x(x4_before_reentry_scaled_sol).full().flatten()
             x4_after_reentry_sol = self.rocket_return.unscale_x(x4_after_reentry_scaled_sol).full().flatten()
-            u4_reentry_sol = self.rocket_return.unscale_u([u4_reentry_scaled_sol]).full().flatten()
+            u4_reentry_scaled_sol = np.asarray(u4_reentry_scaled_sol, dtype=float).reshape(-1)
+            u4_reentry_sol = u4_reentry_scaled_sol * self.rocket_return.scaleU[0]
             x4_before_landing_sol = self.rocket_return.unscale_x(x4_before_landing_scaled_sol).full().flatten()
             x4_landing_sol  = np.zeros_like(x4_landing_scaled_sol)
             for i in range(x4_landing_scaled_sol.shape[1]):
@@ -1747,7 +1774,10 @@ class LV_Optimization(VLType):
             self.Solution['dt4_landing'] = dt4_landing_sol
             self.Solution['x4_before_reentry'] = x4_before_reentry_sol
             self.Solution['x4_after_reentryburn'] = x4_after_reentry_sol
-            self.Solution['u4_reentry'] = float(u4_reentry_sol[0])
+            # Equal intervals: the mean is the equivalent constant throttle.
+            self.Solution['u4_reentry'] = float(u4_reentry_sol[0] if np.all(u4_reentry_sol == u4_reentry_sol[0])
+                                                else np.mean(u4_reentry_sol))
+            self.Solution['u4_reentry_profile'] = u4_reentry_sol
             self.Solution['x4_before_landing'] = x4_before_landing_sol
             self.Solution['x4_landing'] = x4_landing_sol
             self.Solution['u4_landing'] = u4_landing_sol
@@ -1913,9 +1943,11 @@ class LV_Optimization(VLType):
             x4_reentry_sol[:,0] = self.rocket_return.unscale_x(x4_before_reentry_scaled_sol).full().flatten()
             t4_reentry_vec = t4_ballistic_vec[-1] + np.linspace(0.0, dt4_reentry_sol, N4_reentry+1).reshape(-1,1)
             for k in range(N4_reentry+1):
-                if k<N4_ballistic:
-                    x4_reentry_sol[:,k+1] = self.rocket_return.unscale_x(self.rocket_return.dynamics_kp1(self.rocket_return.scale_x(x4_reentry_sol[:,k]), u4_reentry_scaled_sol, dt4_reentry_sol/N4_reentry/self.rocket_return.scaleT)).full().flatten()
-                acc4_reentry_sol[k] = self.rocket_return.specific_acc_fun(self.rocket_return.scale_x(x4_reentry_sol[:,k]), u4_reentry_scaled_sol)
+                u4_reentry_k = u4_reentry_scaled_sol[min(k * u4_reentry_scaled_sol.size // N4_reentry,
+                                                         u4_reentry_scaled_sol.size - 1)]
+                if k<N4_reentry:
+                    x4_reentry_sol[:,k+1] = self.rocket_return.unscale_x(self.rocket_return.dynamics_kp1(self.rocket_return.scale_x(x4_reentry_sol[:,k]), u4_reentry_k, dt4_reentry_sol/N4_reentry/self.rocket_return.scaleT)).full().flatten()
+                acc4_reentry_sol[k] = self.rocket_return.specific_acc_fun(self.rocket_return.scale_x(x4_reentry_sol[:,k]), u4_reentry_k)
                 alt4_reentry_sol[k] = ca.norm_2(ca.vertcat(x4_reentry_sol[0,k], self.rocket_return.R0+x4_reentry_sol[1,k])) - self.rocket_return.R0
                 vel4_reentry_sol[k] = ca.norm_2(ca.vertcat(x4_reentry_sol[2,k], x4_reentry_sol[3,k]))
                 Qdyn4_reentry_sol[k] = 0.5 * (self.atmosphere.rho_fun(alt4_reentry_sol[k]) * self.ScenarioDispersion.AtmosphereDensity) * vel4_reentry_sol[k]**2

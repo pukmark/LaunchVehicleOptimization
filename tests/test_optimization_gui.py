@@ -953,7 +953,7 @@ class ResultRenderingTests(unittest.TestCase):
                 self.assertEqual(case.draft, default_case_inputs())
                 self.assertIsNone(case.result)
                 self.assertIsNone(case.computed_inputs)
-            self.assertEqual([c.color for c in restored.cases], ["#0072B2", "#D55E00", "#009E73"])
+            self.assertEqual([c.color for c in restored.cases], ["#0072B2", "#D55E00", "#009E73", "#E69F00"])
             self.assertTrue(all(v.get() for v in restored.case_visible))
             self.assertIsNone(restored.telemetry)
             self.assertTrue(restored.telemetry_visible.get())
@@ -1314,7 +1314,7 @@ class ResultRenderingTests(unittest.TestCase):
             self.assertEqual([curve.get_color() for curve in app.figures["Booster"].axes[6].lines],
                              [app.cases[1].color, app.cases[2].color])
             burn_count = sum(second_burn_history(case.result, case.request['target_orbit']) is not None
-                             for case in app.cases)
+                             for case in app.cases if case.result is not None)
             self.assertEqual(len(app.figures["Second stage"].axes[0].lines), 6 + burn_count)
             for tab, count in (("S1 details", 3), ("S2 propulsion", 6), ("S2 orbit", 6)):
                 self.assertEqual(app.notebook.tab(app.tabs[tab], "state"), "normal")

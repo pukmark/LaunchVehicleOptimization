@@ -662,6 +662,14 @@ class LaunchVehicle_ECI(VLType):
 @dataclass
 class BoosterReturn_2D(VLType):
     VELOCITY_EPSILON_MPS = 0.1
+    # Reentry burn throttle is piecewise constant on this many equal intervals.
+    REENTRY_INTERVALS = 5
+
+    def dynamics_kp1_Mn_p(self, substeps):
+        """RK4 step with `substeps` equal substeps and lifted parameters (cached)."""
+        if substeps not in self._return_step_cache:
+            self._return_step_cache[substeps] = self._return_step_factory(substeps)
+        return self._return_step_cache[substeps]
     def __init__(self,  atmosphere: Atm_Type.AtmosphereType, 
                         LV_Configuration: int, 
                         ScenarioDispersion: DispesrionFactorsType, 
@@ -742,6 +750,10 @@ class BoosterReturn_2D(VLType):
         self.dynamics_kp1_p = return_step(1)
         self.dynamics_kp1_M50_p = return_step(50)
         self.dynamics_kp1_M20_p = return_step(20)
+        # Other substep counts are built on demand (see dynamics_kp1_Mn_p).
+        object.__setattr__(self, '_return_step_factory', return_step)
+        object.__setattr__(self, '_return_step_cache', {1: self.dynamics_kp1_p, 20: self.dynamics_kp1_M20_p,
+                                                       50: self.dynamics_kp1_M50_p})
         self.dynamics = ca.Function('dynamics_return_scaled', [sym_sx, sym_su],
                                    [self.dynamics_p(sym_sx, sym_su, nominal_p)])
         self.dynamics_kp1 = ca.Function('dynamics_return_kp1', [sym_sx, sym_su, sdt],

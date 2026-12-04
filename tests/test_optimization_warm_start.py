@@ -38,6 +38,31 @@ class WarmStartTests(unittest.TestCase):
             with self.subTest(change=change):
                 self.assertFalse(warm_start_compatible(dict(self.request, **change), self.previous, self.solution))
 
+    def test_builtin_guess_tries_every_seed_and_resolves_best_with_sensitivities(self):
+        from DispersionFit import MULTISTART_SEEDS
+        payloads = dict(zip(MULTISTART_SEEDS, (100., 300., 200., 50.)))
+        calls = []
+        def solve(*args, **kwargs):
+            guess = kwargs['init_guess']
+            calls.append((guess, kwargs['compute_sensitivities']))
+            if isinstance(guess, dict):
+                return dict(guess, sensitivity_derivatives={})
+            payload = payloads.get(guess, 1.)
+            return dict(success=True, payload_mass=payload, objective=-payload, seed=guess)
+        with patch('LV_Optimization_Type.LV_Optimization') as constructor:
+            constructor.return_value.SolveOptimiztion.side_effect = solve
+            result = run_optimization(self.request, None)
+        self.assertEqual(calls[:-1], [(seed, False) for seed in MULTISTART_SEEDS])
+        self.assertEqual((calls[-1][0]['seed'], calls[-1][1]), (.5, True))
+        self.assertEqual(result['payload_mass'], 300.)
+        self.assertIn('sensitivity_derivatives', result)
+        self.assertEqual(result['multistart']['objective_spread'], 250.)
+        with patch('LV_Optimization_Type.LV_Optimization') as constructor:
+            constructor.return_value.SolveOptimiztion.side_effect = solve
+            calls.clear()
+            run_optimization(self.request, None, seeds=())
+        self.assertEqual(calls, [(None, True)])
+
     def test_solver_and_worker_receive_private_snapshot(self):
         self.request['dispersion']['BoosterStageCx0'] = .95
         with patch('LV_Optimization_Type.LV_Optimization') as constructor:

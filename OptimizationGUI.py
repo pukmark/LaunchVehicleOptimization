@@ -20,6 +20,7 @@ import traceback
 import numpy as np
 
 from DispersionFit import (DEFAULT_PARAMETERS, ERROR_SCALES, CHANNEL_UNITS, default_fit_bounds, fit_report,
+                           MULTISTART_SEEDS, _finite_scalar,
                            DEFAULT_VEHICLE_PARAMETERS, prepare_fit_request, fit_parameter_values,
                            validate_fit_parameter_bounds)
 from LaunchSites import LAUNCH_SITES, DEFAULT_LAUNCH_SITE, launch_site_inputs, parse_launch_site
@@ -227,19 +228,49 @@ def warm_start_compatible(request, previous_request, solution):
     return True
 
 
-def run_optimization(request, output_dir, ipopt_options=None, initial_solution=None):
-    """Small solver boundary, also usable without a desktop display."""
+def run_optimization(request, output_dir, ipopt_options=None, initial_solution=None, seeds=MULTISTART_SEEDS):
+    """Small solver boundary, also usable without a desktop display.
+
+    A warm start is one solve. Without one, the problem is solved from each
+    built-in initial-guess seed (recovery cases have several local optima) and
+    the best converged start is re-solved once with sensitivity data. Pass
+    seeds=() for a single solve from the default built-in guess.
+    """
     from LV_Optimization_Type import LV_Optimization
 
-    dispersion = parse_dispersion(request["dispersion"], request["configuration"])
-    model = LV_Optimization(dispersion, request["configuration"],
-                            launch_site=parse_launch_site(request.get("launch_site")))
-    result = model.SolveOptimiztion(
-        RecoveryStrategy=request["recovery"],
-        payload_mass_predefined=parse_payload_mass(request.get("payload_mass_predefined", -1)),
-        Target_Orbit=request["target_orbit"], Plot_interm=False,
-        print_ipopt=True, output_dir=output_dir, ipopt_options=ipopt_options, init_guess=initial_solution,
-    )
+    def solve(guess, sensitivities):
+        dispersion = parse_dispersion(request["dispersion"], request["configuration"])
+        model = LV_Optimization(dispersion, request["configuration"],
+                                launch_site=parse_launch_site(request.get("launch_site")))
+        return model.SolveOptimiztion(
+            RecoveryStrategy=request["recovery"],
+            payload_mass_predefined=parse_payload_mass(request.get("payload_mass_predefined", -1)),
+            Target_Orbit=request["target_orbit"], Plot_interm=False,
+            print_ipopt=True, output_dir=output_dir, ipopt_options=ipopt_options, init_guess=guess,
+            compute_sensitivities=sensitivities,
+        )
+
+    if initial_solution is not None or not seeds:
+        return solve(initial_solution, True)
+    runs, best, best_objective, result = [], None, np.inf, None
+    for number, seed in enumerate(seeds, start=1):
+        print(f"\n=== Initial guess {number}/{len(seeds)} (seed {seed}) ===", flush=True)
+        result = solve(float(seed), False)
+        success, objective = bool(result.get("success")), _finite_scalar(result.get("objective"))
+        runs.append(dict(seed=float(seed), success=success, objective=objective,
+                         payload=_finite_scalar(result.get("payload_mass"))))
+        print(f"Seed {seed}: " + (f"payload {runs[-1]['payload']:.1f} kg" if success else "did not converge"), flush=True)
+        if success and (best is None or objective < best_objective):
+            best, best_objective = result, objective if np.isfinite(objective) else np.inf
+    if best is None:
+        return result
+    print("\n=== Re-solving from the best start with sensitivity data ===", flush=True)
+    result = solve(best, True)
+    if not result.get("success"):
+        result = best  # Keep the converged optimum even without derivatives.
+    converged = [run["objective"] for run in runs if run["success"] and np.isfinite(run["objective"])]
+    result["multistart"] = dict(runs=runs, objective_spread=float(max(converged) - min(converged))
+                                if converged else None)
     return result
 
 

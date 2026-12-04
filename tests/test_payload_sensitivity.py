@@ -18,7 +18,7 @@ from PayloadSensitivity import (compute_sensitivities, compute_sampled_sensitivi
                                 draw_sensitivities, validate_steps, worker,
                                 LAUNCH_PARAMETERS, parameter_values, sensitivity_request)
 from PayloadSensitivity import _solve_nominal
-from DispersionFit import _solve_candidate
+from DispersionFit import MULTISTART_SEEDS, _solve_candidate
 
 
 class PayloadSensitivityTests(unittest.TestCase):
@@ -443,7 +443,12 @@ class PayloadSensitivityTests(unittest.TestCase):
                                                             outputs={'payload_kg': [100.]}))
                 with patch('PayloadSensitivity._solve_candidate', return_value=nominal) as solve:
                     worker(path)
-                solve.assert_called_once_with(request, init_guess=None, compute_sensitivities=True)
+                # Every built-in seed is tried; a converged best is re-solved once with derivatives.
+                self.assertEqual(solve.call_count, len(MULTISTART_SEEDS) + int(success))
+                self.assertEqual([c.kwargs['init_guess'] for c in solve.call_args_list[:len(MULTISTART_SEEDS)]],
+                                 list(MULTISTART_SEEDS))
+                if success:
+                    self.assertTrue(solve.call_args.kwargs['compute_sensitivities'])
                 report = json.loads((path / 'sensitivity_report.json').read_text())
                 self.assertEqual((report['evaluations'], report['total']), (1, 1))
                 if success:
