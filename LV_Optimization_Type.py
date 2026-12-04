@@ -923,17 +923,17 @@ class LV_Optimization(VLType):
             ### set the thrust constraints
             diagnostics.add(reentry, 'Thrust factor upper bound', u4_reentry[0] <= reentry_thrust_max)
             diagnostics.add(reentry, 'Thrust factor lower bound', u4_reentry[0] >= self.rocket_return.FirstStage_MinThrust_Factor)
-            # N_reentry_constraints = 5
-            # x4_reentry_intren = x4_before_reentry
-            # for i in range(N_reentry_constraints):
-            #     diagnostics.add(reentry, f'Dynamic pressure reentry sample={i+1}/{N_reentry_constraints}',
-            #                     self.rocket_return.dynamic_pressure_fun(x4_reentry_intren)/self.rocket_return.Booster_MaxDynamicPressure <= 1.0,
-            #                     self.rocket_return.Booster_MaxDynamicPressure / 1000., 'kPa')
-            #     diagnostics.add(reentry, f'Heat flux reentry sample={i+1}/{N_reentry_constraints}',
-            #                     self.rocket_return.heat_flux_fun(x4_reentry_intren)/self.rocket_return.Booster_MaxHeatFlux <= 1.0,
-            #                     self.rocket_return.Booster_MaxHeatFlux / 1000., 'kW/m²')
-            #     x4_reentry_intren = self.rocket_return.dynamics_kp1(x4_reentry_intren, 0, dt4_reentry/N_reentry_constraints)
-
+            N_reentry_constraints = 5
+            x4_reentry_intren = x4_before_reentry
+            for i in range(N_reentry_constraints):
+                x4_reentry_intren = return_step(x4_reentry_intren, u4_reentry,
+                                                dt4_reentry/N_reentry_constraints, 20//N_reentry_constraints)
+                diagnostics.add(reentry, f'Dynamic pressure reentry sample={i+1}/{N_reentry_constraints}',
+                                return_pressure(x4_reentry_intren)/return_q_limit <= 1.0,
+                                self.rocket_return.Booster_MaxDynamicPressure / 1000., 'kPa')
+                diagnostics.add(reentry, f'Heat flux reentry sample={i+1}/{N_reentry_constraints}',
+                                return_heat(x4_reentry_intren)/self.rocket_return.Booster_MaxHeatFlux <= 1.0,
+                                self.rocket_return.Booster_MaxHeatFlux / 1000., 'kW/m²')
             ### After Reentry, before landing burn (ballistic)
             diagnostics.add(coast, 'Dynamics',
                             x4_before_landing == return_step(x4_after_reentryburn, 0, dt4_before_landing, 20),
