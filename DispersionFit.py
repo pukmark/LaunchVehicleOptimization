@@ -153,8 +153,10 @@ def _solve_candidate(request, init_guess=None, ipopt_options=None, *, compute_se
 
 
 # Built-in initial-guess seeds tried by solve_multistart.
-MULTISTART_SEEDS = (0.35, 0.5, 0.65, 0.8)
-
+MULTISTART_SEEDS = (0.5,)                          # one solve: the old speed and behavior
+# MULTISTART_SEEDS = (0.35, 0.8)                     # two solves
+# MULTISTART_SEEDS = (0.35, 0.5, 0.65, 0.8)          # four solve 
+# MULTISTART_SEEDS = (0.2, 0.35, 0.5, 0.65, 0.8)     # five solves, more robust
 
 def _finite_scalar(value):
     try:

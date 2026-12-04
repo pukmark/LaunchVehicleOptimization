@@ -1596,7 +1596,7 @@ class LV_Optimization(VLType):
             u3_scaled_sol = np.array(sol.value(u3))
             if type(payload_mass_scaled) == ca.MX:
                 payload_mass_scaled_sol = np.array(sol.value(payload_mass_scaled))
-            LaunchAz_sol = np.array(sol.value(LaunchAz))
+            LaunchAz_sol = np.array(sol.value(LaunchAz)) % (2.0 * np.pi)
             propellent_mass_for_final_dv_sol = np.array(sol.value(propellent_mass_for_final_dv))
             if RecoveryStrategy != 'EXP':
                 dt4_reentry_scaled_sol = np.array(sol.value(dt4_reentry))
@@ -1638,7 +1638,7 @@ class LV_Optimization(VLType):
             u3_scaled_sol = np.array(opti.debug.value(u3))
             if type(payload_mass_scaled) == ca.MX:
                 payload_mass_scaled_sol = np.array(opti.debug.value(payload_mass_scaled))
-            LaunchAz_sol = np.array(opti.debug.value(LaunchAz))
+            LaunchAz_sol = np.array(opti.debug.value(LaunchAz)) % (2.0 * np.pi)
             propellent_mass_for_final_dv_sol = np.array(opti.debug.value(propellent_mass_for_final_dv))
             if RecoveryStrategy != 'EXP':
                 dt4_reentry_scaled_sol = np.array(opti.debug.value(dt4_reentry))
