@@ -10,7 +10,7 @@ import numpy as np
 import casadi as ca
 from scipy.optimize import least_squares, minimize_scalar
 import Atmosphere_Type as Atm_Type
-from ActiveSetSensitivity import active_set_sensitivity
+from ActiveSetSensitivity import first_order_sensitivity, second_order_sensitivity
 import LV_Type_scaled as LV_Type
 import LV_Plot as LVp
 import pickle
@@ -485,7 +485,7 @@ class _SensitivityParameters:
         self.theta = ca.vertcat(*[self.rows[name]['variable'] for name in self.names]) if self.names else ca.MX()
 
     @property
-    def active(self):
+    def has_parameters(self):
         return bool(self.rows)
 
     def factor(self, dispersion, name):
@@ -589,9 +589,13 @@ class LV_Optimization(VLType):
                          ipopt_options = None,
                          output_dir = 'Results',
                          initial_guess_diagnostics: bool = True,
-                         compute_sensitivities=True):
+                         compute_sensitivities=True,
+                         sensitivity_method='first_order'):
+        """Use 'first_order' for the objective gradient or 'second_order' to include curvature."""
         if RecoveryStrategy not in {'EXP', 'ASDS', 'RTLS'}:
             raise ValueError(f'Unknown recovery strategy: {RecoveryStrategy}')
+        if sensitivity_method not in {'first_order', 'second_order'}:
+            raise ValueError(f'Unknown sensitivity method: {sensitivity_method}')
         if init_guess is None:
             init_guess = 0.5
         elif isinstance(init_guess, dict):
@@ -655,7 +659,7 @@ class LV_Optimization(VLType):
         LaunchAz = opti.variable(1)
 
         payload_mass = payload_mass_scaled * self.booster.scaleX[4]
-        if lifted.active:
+        if lifted.has_parameters:
             dispersed = lifted.masses(self.LV_Configuration, self.ScenarioDispersion)
             stack_mass = dispersed['stack']
             second_full = dispersed['second_full']
@@ -679,35 +683,35 @@ class LV_Optimization(VLType):
         payload_acc_limit = lifted.limit('Payload_Max_acc', self.booster.Payload_Max_acc)
 
         def eci_step(state, control, step):
-            if not lifted.active:
+            if not lifted.has_parameters:
                 return self.eci.dynamics_kp1(state, control, step)
             isp = self.eci.SecondStage_Vac_Isp if lifted.physical_isp is None else lifted.physical_isp
             return self.eci.dynamics_kp1_p(state, control, step, isp, second_stage_thrust)
 
         def booster_step(state, control, step):
-            if not lifted.active:
+            if not lifted.has_parameters:
                 return self.booster.dynamics_kp1(state, control, step)
             return self.booster.dynamics_kp1_p(state, control, step, booster_parameters)
 
         def booster_pressure(state):
-            if not lifted.active:
+            if not lifted.has_parameters:
                 return self.booster.dynamic_pressure_fun(state)
             return self.booster.dynamic_pressure_p(state, booster_parameters)
 
         def booster_acceleration(state, control):
-            if not lifted.active:
+            if not lifted.has_parameters:
                 return self.booster.specific_acc_fun(state, control)
             return self.booster.specific_acc_p(state, control, booster_parameters)
 
         def second_stage_acceleration(state, control):
-            if not lifted.active:
+            if not lifted.has_parameters:
                 return self.eci.specific_acc_fun(state, control)
             return self.eci.specific_acc_p(state, control, second_stage_thrust)
 
         def return_step(state, control, step, substeps):
             # Any substep count is honoured (previously only 1, 20 and 50 were;
             # other values silently fell back to a single RK4 step).
-            if not lifted.active:
+            if not lifted.has_parameters:
                 if substeps == 50:
                     return self.rocket_return.dynamics_kp1_M50(state, control, step)
                 if substeps == 20:
@@ -719,12 +723,12 @@ class LV_Optimization(VLType):
             return self.rocket_return.dynamics_kp1_Mn_p(substeps)(state, control, step, parameters)
 
         def return_pressure(state):
-            if not lifted.active:
+            if not lifted.has_parameters:
                 return self.rocket_return.dynamic_pressure_fun(state)
             return self.rocket_return.dynamic_pressure_p(state, lifted.return_parameters())
 
         def return_heat(state):
-            if not lifted.active:
+            if not lifted.has_parameters:
                 return self.rocket_return.heat_flux_fun(state)
             return self.rocket_return.heat_flux_p(state, lifted.return_parameters())
 
@@ -787,7 +791,7 @@ class LV_Optimization(VLType):
 
         # Set the initial state - the final state of the boost phase transformed to ECI
         diagnostics.add(phase2, 'Time step lower bound', dt2 >= 0.1/self.eci.scaleT, self.eci.scaleT, 's')
-        if lifted.active:
+        if lifted.has_parameters:
             eci_pos, eci_vel = self.eci.local_to_eci_p(
                 ca.vertcat(x1f[0], 0.0, x1f[1]), ca.vertcat(x1f[2], 0.0, x1f[3]), LaunchAz, launch_altitude)
         else:
@@ -915,7 +919,7 @@ class LV_Optimization(VLType):
                 x4_afterCoast = _boostback_coast(self.boostback, x4_0)
                 boostback_step = (self.boostback.dynamics_kp1_M20_p(x4_afterCoast, u4_boostback, dt4_boostback,
                                                                   lifted.boostback_parameters())
-                                  if lifted.active else
+                                  if lifted.has_parameters else
                                   self.boostback.dynamics_kp1_M20(x4_afterCoast, u4_boostback, dt4_boostback))
                 diagnostics.add(boostback, 'Dynamics',
                                 x4_boostback == boostback_step,
@@ -1614,13 +1618,18 @@ class LV_Optimization(VLType):
                     dt4_boostback_scaled_sol = np.array(sol.value(dt4_boostback))
                     x4_boostback_scaled_sol = np.array(sol.value(x4_boostback))
                     u4_boostback_scaled_sol = np.array(sol.value(u4_boostback))
-            if lifted.active:
-                outputs = {'performance_kg': x3f[6] - propellent_mass_for_final_dv}
-                if type(payload_mass_scaled) == ca.MX:
-                    outputs['payload_kg'] = payload_mass_scaled * self.booster.scaleX[4]
+            if lifted.has_parameters:
                 try:
-                    sensitivity_derivatives = active_set_sensitivity(
-                        opti, sol, lifted.theta, lifted.names, outputs)
+                    if sensitivity_method == 'first_order':
+                        sensitivity_derivatives = first_order_sensitivity(
+                            opti, sol, lifted.theta, lifted.names)
+                    elif sensitivity_method == 'second_order':
+                        sensitivity_derivatives = second_order_sensitivity(
+                            opti, sol, lifted.theta, lifted.names)
+                    if payload_mass_predefined < 0:
+                        # The maximum-payload objective is minus payload in kg.
+                        sensitivity_derivatives.setdefault('outputs', {})['payload_kg'] = [
+                            -slope for slope in sensitivity_derivatives['dJ']]
                 except Exception as exc:
                     sensitivity_derivatives = {'error': f'{type(exc).__name__}: {exc}'}
 
