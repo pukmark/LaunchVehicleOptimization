@@ -253,6 +253,9 @@ class VLType(PythonMsg):
         self.StarShipDatabase()
 
         # Starship V3 published capacities.
+        
+        self.EmptyFirstStageMass = 319.0e3       # [kg] DLR estimate
+        self.EmptySecondStageMass = 126.0e3      # [kg] DLR estimate
         self.FirstStagePropellentMass = 3650.0 * 10**3
         self.SecondStagePropellentMass = 1600.0 * 10**3
 
@@ -262,6 +265,31 @@ class VLType(PythonMsg):
         self.FirstStage_SL_Thrust = 8240.0 * tonne_force
         self.FirstStage_Vac_Thrust = 33.0 * 275.0 * tonne_force
         self.SecondStage_Thrust = 1614.0 * tonne_force
+        
+        self.FairingSeparationAltitude = 80.0e3   # Dummy event [m]
+        self.FirstStage_MaxDynamicPressure = 35.0e3  # [Pa]
+        self.FirstStage_StageSeparationMaxDynamicPressure = 2.0e3
+        self.FirstStage_MaxQdynAlpha = 5.0e3      # [Pa rad]
+        self.FirstStage_MaxAlpha = np.deg2rad(10.0)
+    
+        self.Booster_Cd0 = 1.6                    # [-]
+        self.Booster_MaxDynamicPressure = 150.0e3 # [Pa] DLR model
+
+        self.Booster_MaxHeatFlux = 150.0e3        # [W/m^2] Assumed
+        self.Booster_k_empirical = 2.0e-4         # Model coefficient
+        
+        self.FirstStage_SL_Thrust = 8240.0 * tonne_force
+        self.FirstStage_SL_Isp = 329.6            # [s]
+        # Estimated nozzle exit diameter of 1.30 m per engine
+        self.FirstStage_Ae = 33.0 * np.pi * (1.30 / 2.0)**2
+        self.SecondStage_CoastTimeAfterSep = 0.001  # Hot staging
+
+        self.SecondStage_Thrust = 1614.0 * tonne_force
+
+        self.SecondStage_Vac_Isp = 366.0          # [s] Effective
+
+        self.SecondStage_MinThrust_Factor = 0.50
+        self.SecondStage_MinThrust_IspFactor = 0.98
 
         self.__post_init__()
 
